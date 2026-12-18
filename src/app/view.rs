@@ -1,0 +1,591 @@
+//! State of the repository currently open in the main panes.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+
+use git2::Oid;
+
+use crate::git::graph::{GraphBuilder, GraphRow};
+use crate::git::read::{CommitDetail, CommitRow, DiffSource, FileDiff, RefsData, StatusData};
+use crate::ui::text::{TextArea, TextInput};
+
+/// Scrollable list position.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListState {
+    pub sel: usize,
+    pub offset: usize,
+    /// Visible rows, recorded at the last draw.
+    pub height: usize,
+}
+
+impl ListState {
+    pub fn ensure_visible(&mut self) {
+        let h = self.height.max(1);
+        if self.sel < self.offset {
+            self.offset = self.sel;
+        } else if self.sel >= self.offset + h {
+            self.offset = self.sel + 1 - h;
+        }
+    }
+
+    pub fn clamp(&mut self, len: usize) {
+        if len == 0 {
+            self.sel = 0;
+            self.offset = 0;
+            return;
+        }
+        self.sel = self.sel.min(len - 1);
+        self.offset = self.offset.min(len.saturating_sub(1));
+    }
+
+    pub fn move_by(&mut self, delta: isize, len: usize) {
+        if len == 0 {
+            return;
+        }
+        self.sel = (self.sel as isize + delta).clamp(0, len as isize - 1) as usize;
+        self.ensure_visible();
+    }
+
+    pub fn scroll_by(&mut self, delta: isize, len: usize) {
+        let max = len.saturating_sub(self.height.max(1));
+        self.offset = (self.offset as isize + delta).clamp(0, max as isize) as usize;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefSection {
+    Local,
+    Remotes,
+    Tags,
+    Stashes,
+    Worktrees,
+    Submodules,
+}
+
+impl RefSection {
+    pub const ALL: [RefSection; 6] =
+        [Self::Local, Self::Remotes, Self::Tags, Self::Stashes, Self::Worktrees, Self::Submodules];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Remotes => "Remotes",
+            Self::Tags => "Tags",
+            Self::Stashes => "Stashes",
+            Self::Worktrees => "Worktrees",
+            Self::Submodules => "Submodules",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefRow {
+    Section(RefSection, usize),
+    /// A branch folder. `key` is its collapse key; `head` marks that HEAD's branch is inside.
+    Folder {
+        key: String,
+        path: String,
+        count: usize,
+        head: bool,
+    },
+    Remote(usize),
+    Local(usize),
+    RemoteBranch(usize, usize),
+    Tag(usize),
+    Stash(usize),
+    Worktree(usize),
+    Submodule(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileSection {
+    Conflicted,
+    Unstaged,
+    Staged,
+    Commit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailRow {
+    Header(FileSection, usize),
+    File(FileSection, usize),
+}
+
+#[derive(Debug, Clone)]
+pub enum DetailMode {
+    Wip,
+    Loading(Oid),
+    Commit(Box<CommitDetail>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffRow {
+    Hunk(usize),
+    Line(usize, usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct DiffView {
+    pub source: DiffSource,
+    pub file: String,
+    /// Status letter of the file (`?` for untracked).
+    pub kind: char,
+    pub diff: Option<FileDiff>,
+    pub error: Option<String>,
+    pub rows: Vec<DiffRow>,
+    pub list: ListState,
+    /// Start of a line-range selection (row index); the cursor is `list.sel`.
+    pub anchor: Option<usize>,
+    pub ignore_ws: bool,
+    pub epoch: u64,
+    /// Horizontal scroll in columns.
+    pub hscroll: usize,
+}
+
+impl DiffView {
+    pub fn new(source: DiffSource, file: String, kind: char, epoch: u64, ignore_ws: bool) -> Self {
+        Self {
+            source,
+            file,
+            kind,
+            diff: None,
+            error: None,
+            rows: Vec::new(),
+            list: ListState::default(),
+            anchor: None,
+            ignore_ws,
+            epoch,
+            hscroll: 0,
+        }
+    }
+
+    pub fn set_diff(&mut self, d: FileDiff) {
+        self.rows.clear();
+        for (h, hunk) in d.hunks.iter().enumerate() {
+            self.rows.push(DiffRow::Hunk(h));
+            for l in 0..hunk.lines.len() {
+                self.rows.push(DiffRow::Line(h, l));
+            }
+        }
+        self.diff = Some(d);
+        self.list.clamp(self.rows.len());
+        self.anchor = None;
+    }
+
+    /// Whether lines can be staged/unstaged from this diff.
+    pub fn is_stageable(&self) -> bool {
+        matches!(self.source, DiffSource::Unstaged | DiffSource::Staged)
+            && self.diff.as_ref().map(|d| !d.binary).unwrap_or(false)
+    }
+
+    /// The hunk containing the cursor.
+    pub fn cursor_hunk(&self) -> Option<usize> {
+        self.rows.get(self.list.sel).map(|r| match r {
+            DiffRow::Hunk(h) | DiffRow::Line(h, _) => *h,
+        })
+    }
+
+    /// Selected change lines: the anchor..cursor range, or the cursor line, or (on a hunk
+    /// header) the whole hunk.
+    pub fn selection(&self) -> BTreeSet<(usize, usize)> {
+        let Some(diff) = &self.diff else { return BTreeSet::new() };
+        let (a, b) = match self.anchor {
+            Some(a) => (a.min(self.list.sel), a.max(self.list.sel)),
+            None => (self.list.sel, self.list.sel),
+        };
+        if self.anchor.is_none()
+            && let Some(DiffRow::Hunk(h)) = self.rows.get(self.list.sel)
+        {
+            return crate::git::patch::hunk_selection(diff, *h);
+        }
+        let mut out = BTreeSet::new();
+        for r in self.rows.iter().take(b + 1).skip(a) {
+            match *r {
+                DiffRow::Line(h, l) => {
+                    if matches!(diff.hunks[h].lines[l].origin, '+' | '-') {
+                        out.insert((h, l));
+                    }
+                }
+                DiffRow::Hunk(h) => {
+                    // A header inside a range selects nothing extra; whole-hunk staging is
+                    // done by selecting the header alone.
+                    let _ = h;
+                }
+            }
+        }
+        out
+    }
+
+    pub fn in_selection(&self, row: usize) -> bool {
+        match self.anchor {
+            Some(a) => row >= a.min(self.list.sel) && row <= a.max(self.list.sel),
+            None => false,
+        }
+    }
+}
+
+/// A ref label drawn next to a commit in the graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefLabel {
+    Head(String),
+    Local(String),
+    Remote(String),
+    Tag(String),
+}
+
+pub struct RepoView {
+    pub path: PathBuf,
+    /// Bumped on every open so results from a previous repo are ignored.
+    pub epoch: u64,
+    pub refs: Option<RefsData>,
+    pub refs_error: Option<String>,
+    pub status: StatusData,
+    pub status_loaded: bool,
+
+    // History graph
+    pub commits: Vec<CommitRow>,
+    pub graph_rows: Vec<GraphRow>,
+    pub builder: GraphBuilder,
+    pub max_lanes: usize,
+    pub log_gen: u64,
+    /// Asks the history streaming worker for the next page; dropping it stops the worker.
+    pub log_demand: Option<std::sync::mpsc::Sender<()>>,
+    pub log_more: bool,
+    pub log_loading: bool,
+    pub log_error: Option<String>,
+    pub labels: HashMap<Oid, Vec<RefLabel>>,
+    pub refs_signature: u64,
+    pub graph: ListState,
+    /// Oid to reselect once a reload arrives.
+    pub pending_select: Option<Oid>,
+
+    // Sidebar
+    pub ref_rows: Vec<RefRow>,
+    /// Tree depth of each row in `ref_rows` (same index).
+    pub ref_depth: Vec<u8>,
+    pub refs_list: ListState,
+    /// Branch patterns listed first in the branch trees (see `UiConfig::priority_branches`).
+    pub priority: Vec<String>,
+    pub collapsed: HashSet<String>,
+    pub filter: TextInput,
+    pub filter_active: bool,
+
+    // Detail / staging
+    pub detail: DetailMode,
+    pub detail_rows: Vec<DetailRow>,
+    pub detail_list: ListState,
+    pub message: TextArea,
+    pub amend: bool,
+
+    pub diff: Option<DiffView>,
+    pub diff_gen: u64,
+    pub diff_maximized: bool,
+    pub ignore_ws: bool,
+
+    pub refresh_in_flight: bool,
+    pub refresh_pending: bool,
+}
+
+impl RepoView {
+    pub fn new(path: PathBuf, epoch: u64, collapsed: HashSet<String>) -> Self {
+        Self {
+            path,
+            epoch,
+            refs: None,
+            refs_error: None,
+            status: StatusData::default(),
+            status_loaded: false,
+            commits: Vec::new(),
+            graph_rows: Vec::new(),
+            builder: GraphBuilder::new(),
+            max_lanes: 1,
+            log_gen: 0,
+            log_demand: None,
+            log_more: false,
+            log_loading: false,
+            log_error: None,
+            labels: HashMap::new(),
+            refs_signature: 0,
+            graph: ListState::default(),
+            pending_select: None,
+            ref_rows: Vec::new(),
+            ref_depth: Vec::new(),
+            refs_list: ListState::default(),
+            priority: super::branch_tree::default_priority(),
+            collapsed,
+            filter: TextInput::default(),
+            filter_active: false,
+            detail: DetailMode::Wip,
+            detail_rows: Vec::new(),
+            detail_list: ListState::default(),
+            message: TextArea::default(),
+            amend: false,
+            diff: None,
+            diff_gen: 0,
+            diff_maximized: false,
+            ignore_ws: false,
+            refresh_in_flight: false,
+            refresh_pending: false,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        self.path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// The graph has a synthetic "uncommitted changes" row at the top when the tree is dirty.
+    pub fn has_wip_row(&self) -> bool {
+        self.status_loaded && !self.status.is_clean()
+    }
+
+    pub fn graph_len(&self) -> usize {
+        self.commits.len() + usize::from(self.has_wip_row())
+    }
+
+    /// Commit index for a graph row, or None for the WIP row.
+    pub fn graph_commit_index(&self, row: usize) -> Option<usize> {
+        if self.has_wip_row() { row.checked_sub(1) } else { Some(row) }.filter(|i| *i < self.commits.len())
+    }
+
+    pub fn selected_commit(&self) -> Option<&CommitRow> {
+        self.graph_commit_index(self.graph.sel).and_then(|i| self.commits.get(i))
+    }
+
+    pub fn is_unborn(&self) -> bool {
+        matches!(self.refs.as_ref().map(|r| &r.head), Some(crate::git::read::HeadInfo::Unborn(_)))
+    }
+
+    // ----- sidebar rows -----
+
+    pub fn rebuild_ref_rows(&mut self) {
+        let prev = self.ref_rows.get(self.refs_list.sel).cloned();
+        self.ref_rows.clear();
+        self.ref_depth.clear();
+        let Some(refs) = &self.refs else { return };
+        let f = self.filter.value.to_lowercase();
+        let pass = |s: &str| f.is_empty() || s.to_lowercase().contains(&f);
+        for sec in RefSection::ALL {
+            let key = sec.title().to_string();
+            let collapsed = self.collapsed.contains(&key) && f.is_empty();
+            let mut items: Vec<(RefRow, u8)> = Vec::new();
+            // While filtering, every folder is open so the matches are visible.
+            let filtering = !f.is_empty();
+            match sec {
+                RefSection::Local => {
+                    let names: Vec<(usize, &str)> = refs
+                        .locals
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, b)| pass(&b.name))
+                        .map(|(i, b)| (i, b.name.as_str()))
+                        .collect();
+                    let head = refs.current_local().map(|b| b.name.as_str());
+                    let key = |path: &str| format!("folder:L:{path}");
+                    let is_collapsed = |path: &str| !filtering && self.collapsed.contains(&key(path));
+                    for node in super::branch_tree::build(&names, &self.priority, &is_collapsed) {
+                        items.push(match node {
+                            super::branch_tree::Node::Leaf { index, depth } => (RefRow::Local(index), depth),
+                            super::branch_tree::Node::Folder { path, depth, count } => {
+                                let head = head.is_some_and(|h| h.starts_with(&format!("{path}/")));
+                                (RefRow::Folder { key: key(&path), path, count, head }, depth)
+                            }
+                        });
+                    }
+                }
+                RefSection::Remotes => {
+                    for (ri, r) in refs.remotes.iter().enumerate() {
+                        let names: Vec<(usize, &str)> = r
+                            .branches
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| pass(&b.name))
+                            .map(|(bi, b)| (bi, b.branch.as_str()))
+                            .collect();
+                        if filtering && names.is_empty() {
+                            continue;
+                        }
+                        items.push((RefRow::Remote(ri), 0));
+                        let rkey = format!("remote:{}", r.name);
+                        if self.collapsed.contains(&rkey) && !filtering {
+                            continue;
+                        }
+                        let key = |path: &str| format!("folder:R:{}:{path}", r.name);
+                        let is_collapsed = |path: &str| !filtering && self.collapsed.contains(&key(path));
+                        for node in super::branch_tree::build(&names, &self.priority, &is_collapsed) {
+                            items.push(match node {
+                                super::branch_tree::Node::Leaf { index, depth } => {
+                                    (RefRow::RemoteBranch(ri, index), depth + 1)
+                                }
+                                super::branch_tree::Node::Folder { path, depth, count } => {
+                                    (RefRow::Folder { key: key(&path), path, count, head: false }, depth + 1)
+                                }
+                            });
+                        }
+                    }
+                }
+                RefSection::Tags => {
+                    for (i, t) in refs.tags.iter().enumerate() {
+                        if pass(&t.name) {
+                            items.push((RefRow::Tag(i), 0));
+                        }
+                    }
+                }
+                RefSection::Stashes => {
+                    for (i, s) in refs.stashes.iter().enumerate() {
+                        if pass(&s.message) {
+                            items.push((RefRow::Stash(i), 0));
+                        }
+                    }
+                }
+                RefSection::Worktrees => {
+                    for (i, w) in refs.worktrees.iter().enumerate() {
+                        if pass(&w.name) {
+                            items.push((RefRow::Worktree(i), 0));
+                        }
+                    }
+                }
+                RefSection::Submodules => {
+                    for (i, s) in refs.submodules.iter().enumerate() {
+                        if pass(&s.path) {
+                            items.push((RefRow::Submodule(i), 0));
+                        }
+                    }
+                }
+            }
+            let count = match sec {
+                RefSection::Remotes => refs.remotes.len(),
+                RefSection::Local => refs.locals.iter().filter(|b| pass(&b.name)).count(),
+                _ => items.len(),
+            };
+            if !f.is_empty() && items.is_empty() {
+                continue;
+            }
+            self.ref_rows.push(RefRow::Section(sec, count));
+            self.ref_depth.push(0);
+            if !collapsed {
+                for (row, depth) in items {
+                    self.ref_rows.push(row);
+                    self.ref_depth.push(depth);
+                }
+            }
+        }
+        if let Some(prev) = prev
+            && let Some(i) = self.ref_rows.iter().position(|r| *r == prev)
+        {
+            self.refs_list.sel = i;
+        }
+        self.refs_list.clamp(self.ref_rows.len());
+    }
+
+    pub fn rebuild_labels(&mut self) {
+        self.labels.clear();
+        let Some(refs) = &self.refs else { return };
+        let mut local_at: HashSet<(Oid, String)> = HashSet::new();
+        for b in &refs.locals {
+            if let Some(o) = b.oid {
+                let label = if b.is_head { RefLabel::Head(b.name.clone()) } else { RefLabel::Local(b.name.clone()) };
+                self.labels.entry(o).or_default().push(label);
+                local_at.insert((o, b.name.clone()));
+            }
+        }
+        if let (crate::git::read::HeadInfo::Detached(_), Some(o)) = (&refs.head, refs.head_oid) {
+            self.labels.entry(o).or_default().insert(0, RefLabel::Head("HEAD".into()));
+        }
+        for r in &refs.remotes {
+            for b in &r.branches {
+                if let Some(o) = b.oid {
+                    // A remote branch at the same commit as the same-named local branch is
+                    // implied by the local label; skip it to keep rows short.
+                    if local_at.contains(&(o, b.branch.clone())) {
+                        continue;
+                    }
+                    self.labels.entry(o).or_default().push(RefLabel::Remote(b.name.clone()));
+                }
+            }
+        }
+        for t in &refs.tags {
+            if let Some(o) = t.oid {
+                self.labels.entry(o).or_default().push(RefLabel::Tag(t.name.clone()));
+            }
+        }
+    }
+
+    /// Hash of every ref target; when it changes the history must be reloaded.
+    pub fn compute_refs_signature(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        if let Some(r) = &self.refs {
+            r.head_oid.hash(&mut h);
+            for b in &r.locals {
+                b.oid.hash(&mut h);
+                b.name.hash(&mut h);
+            }
+            for rm in &r.remotes {
+                for b in &rm.branches {
+                    b.oid.hash(&mut h);
+                }
+            }
+            for t in &r.tags {
+                t.oid.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    // ----- detail rows -----
+
+    pub fn rebuild_detail_rows(&mut self) {
+        let prev = self.detail_rows.get(self.detail_list.sel).cloned();
+        let prev_file = prev.as_ref().and_then(|r| self.detail_row_path(r));
+        self.detail_rows.clear();
+        match &self.detail {
+            DetailMode::Wip => {
+                let s = &self.status;
+                if !s.conflicted.is_empty() {
+                    self.detail_rows.push(DetailRow::Header(FileSection::Conflicted, s.conflicted.len()));
+                    self.detail_rows
+                        .extend((0..s.conflicted.len()).map(|i| DetailRow::File(FileSection::Conflicted, i)));
+                }
+                self.detail_rows.push(DetailRow::Header(FileSection::Unstaged, s.unstaged.len()));
+                self.detail_rows.extend((0..s.unstaged.len()).map(|i| DetailRow::File(FileSection::Unstaged, i)));
+                self.detail_rows.push(DetailRow::Header(FileSection::Staged, s.staged.len()));
+                self.detail_rows.extend((0..s.staged.len()).map(|i| DetailRow::File(FileSection::Staged, i)));
+            }
+            DetailMode::Commit(c) => {
+                self.detail_rows.push(DetailRow::Header(FileSection::Commit, c.files.len()));
+                self.detail_rows.extend((0..c.files.len()).map(|i| DetailRow::File(FileSection::Commit, i)));
+            }
+            DetailMode::Loading(_) => {}
+        }
+        // Keep the selection on the same file (in the same section) if it still exists, else
+        // stay at the same index.
+        if let (Some(prev), Some(path)) = (prev, prev_file) {
+            let sec = match prev {
+                DetailRow::File(s, _) | DetailRow::Header(s, _) => s,
+            };
+            if let Some(i) = self.detail_rows.iter().position(|r| {
+                matches!(r, DetailRow::File(s, _) if *s == sec) && self.detail_row_path(r).as_deref() == Some(&path)
+            }) {
+                self.detail_list.sel = i;
+            }
+        }
+        self.detail_list.clamp(self.detail_rows.len());
+    }
+
+    pub fn detail_row_path(&self, r: &DetailRow) -> Option<String> {
+        self.detail_row_entry(r).map(|e| e.path.clone())
+    }
+
+    pub fn detail_row_entry(&self, r: &DetailRow) -> Option<&crate::git::read::FileEntry> {
+        match r {
+            DetailRow::File(FileSection::Conflicted, i) => self.status.conflicted.get(*i),
+            DetailRow::File(FileSection::Unstaged, i) => self.status.unstaged.get(*i),
+            DetailRow::File(FileSection::Staged, i) => self.status.staged.get(*i),
+            DetailRow::File(FileSection::Commit, i) => match &self.detail {
+                DetailMode::Commit(c) => c.files.get(*i),
+                _ => None,
+            },
+            DetailRow::Header(..) => None,
+        }
+    }
+}

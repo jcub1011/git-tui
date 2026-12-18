@@ -1,0 +1,23 @@
+[package]
+name = "git-tui"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+base64 = "0.23.1"
+directories = "6.0.0"
+git2 = { version = "0.21.0", default-features = false }
+notify-debouncer-mini = "0.8.0"
+ratatui = "0.30.2"
+raw-window-handle = "0.6"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+smallvec = "1.16.6"
+toml = "1.2.3"
+unicode-width = "0.2.3"
+ureq = { version = "3.6.0", default-features = false, features = ["native-tls-no-default", "json", "win-system-proxy", "gzip"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,0 +1,903 @@
+//! End-to-end UI tests: drive the real App with synthetic input and render into a TestBackend.
+
+use std::path::Path;
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+
+use crate::app::App;
+use crate::app::modal::Modal;
+use crate::event::AppEvent;
+use crate::git::cli::{self, GitCmd};
+use crate::ui::hit::Hit;
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = cli::run(&GitCmd::new(dir, args.iter().copied())).unwrap();
+    assert!(out.success, "git {args:?}: {}", out.combined());
+}
+
+fn setup_repo(dir: &Path) {
+    for (k, v) in
+        [("user.name", "T"), ("user.email", "t@e.com"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")]
+    {
+        git(dir, &["config", k, v]);
+    }
+}
+
+struct Harness {
+    app: App,
+    rx: Receiver<AppEvent>,
+    term: Terminal<TestBackend>,
+}
+
+impl Harness {
+    fn new(config: &Path) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let app = App::new(config.to_path_buf(), tx);
+        let term = Terminal::new(TestBackend::new(170, 48)).unwrap();
+        let mut h = Self { app, rx, term };
+        h.settle();
+        h
+    }
+
+    /// Process events until nothing has arrived for a while and no ops are running.
+    fn settle(&mut self) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            match self.rx.recv_timeout(Duration::from_millis(400)) {
+                Ok(ev) => {
+                    // Ignore file-watcher noise so tests are deterministic.
+                    if !matches!(ev, AppEvent::FsChanged(_)) {
+                        self.app.handle_event(ev);
+                    }
+                }
+                Err(_) if self.app.running.is_empty() => break,
+                Err(_) => {}
+            }
+            assert!(Instant::now() < deadline, "app did not settle");
+        }
+        self.draw();
+    }
+
+    fn draw(&mut self) -> String {
+        let app = &mut self.app;
+        self.term.draw(|f| crate::ui::draw(app, f)).unwrap();
+        let buf = self.term.backend().buffer().clone();
+        let mut s = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                s.push_str(buf[(x, y)].symbol());
+            }
+            s.push('\n');
+        }
+        // Set GIT_TUI_DUMP=<file> to append every rendered frame for visual inspection.
+        if let Ok(p) = std::env::var("GIT_TUI_DUMP") {
+            use std::io::Write;
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                let _ = writeln!(f, "{s}\n{}", "=".repeat(170));
+            }
+        }
+        s
+    }
+
+    fn key(&mut self, code: KeyCode) {
+        self.key_mod(code, KeyModifiers::NONE);
+    }
+
+    fn key_mod(&mut self, code: KeyCode, modifiers: KeyModifiers) {
+        self.app.handle_event(AppEvent::Input(Event::Key(KeyEvent {
+            code,
+            modifiers,
+            kind: KeyEventKind::Press,
+            state: KeyEventState::NONE,
+        })));
+        self.draw();
+    }
+
+    fn click_hit(&mut self, hit: Hit, button: MouseButton) {
+        let r = self.app.hits.rect_of(hit).unwrap_or_else(|| panic!("{hit:?} not on screen"));
+        let ev =
+            MouseEvent { kind: MouseEventKind::Down(button), column: r.x + 1, row: r.y, modifiers: KeyModifiers::NONE };
+        self.app.handle_event(AppEvent::Input(Event::Mouse(ev)));
+        let up = MouseEvent { kind: MouseEventKind::Up(button), ..ev };
+        self.app.handle_event(AppEvent::Input(Event::Mouse(up)));
+        self.draw();
+    }
+}
+
+#[test]
+fn full_workflow_through_the_ui() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let bare = root.join("Widget.git");
+    git(root, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]);
+    let seed = root.join("seed");
+    std::fs::create_dir_all(&seed).unwrap();
+    git(&seed, &["init", "-q", "-b", "main"]);
+    setup_repo(&seed);
+    std::fs::write(seed.join("app.txt"), "alpha\nbeta\ngamma\n").unwrap();
+    git(&seed, &["add", "-A"]);
+    git(&seed, &["commit", "-q", "-m", "Initial widget"]);
+    git(&seed, &["push", "-q", &bare.to_string_lossy(), "main"]);
+
+    let clones = root.join("clones");
+    std::fs::create_dir_all(&clones).unwrap();
+    for name in ["widget-main", "widget-2"] {
+        git(&clones, &["clone", "-q", &bare.to_string_lossy(), name]);
+        setup_repo(&clones.join(name));
+        git(&clones.join(name), &["reset", "-q", "--hard"]);
+    }
+    let a = crate::workspace::registry::normalize_path(&clones.join("widget-main"));
+    let b = crate::workspace::registry::normalize_path(&clones.join("widget-2"));
+    std::fs::write(a.join("app.txt"), "alpha\nBETA\ngamma\ndelta\n").unwrap();
+
+    // Register both clones in a fresh config.
+    let config_path = root.join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &a).unwrap();
+    crate::workspace::registry::add(&mut cfg, &b).unwrap();
+    cfg.save(&config_path).unwrap();
+
+    let mut h = Harness::new(&config_path);
+    let screen = h.draw();
+    assert!(screen.contains("Widget"), "group header missing:\n{screen}");
+    assert!(screen.contains("widget-main") && screen.contains("widget-2"), "{screen}");
+    assert!(screen.contains('*'), "dirty badge missing:\n{screen}");
+
+    // Double-click the first clone (sorted: widget-2, widget-main) to open widget-main.
+    let row = h
+        .app
+        .tree_rows
+        .iter()
+        .position(
+            |r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry, .. } if h.app.entries[*entry].path == a),
+        )
+        .unwrap();
+    h.click_hit(Hit::TreeRow(row), MouseButton::Left);
+    h.click_hit(Hit::TreeRow(row), MouseButton::Left);
+    h.settle();
+    let screen = h.draw();
+    assert!(screen.contains("Initial widget"), "commit missing:\n{screen}");
+    assert!(screen.contains("WIP"), "WIP row missing:\n{screen}");
+    assert!(screen.contains("Unstaged"), "{screen}");
+    assert!(screen.contains("[main]"), "branch label missing:\n{screen}");
+
+    // Click the changed file: the diff opens.
+    let file_row = {
+        let v = h.app.view.as_ref().unwrap();
+        v.detail_rows
+            .iter()
+            .position(|r| matches!(r, crate::app::view::DetailRow::File(crate::app::view::FileSection::Unstaged, _)))
+            .unwrap()
+    };
+    h.click_hit(Hit::DetailRow(file_row), MouseButton::Left);
+    h.settle();
+    let screen = h.draw();
+    assert!(screen.contains("BETA") && screen.contains("delta"), "diff missing:\n{screen}");
+
+    // Keyboard: move to the "+delta" line and stage just that line.
+    h.app.focus = crate::ui::hit::Pane::Diff;
+    let target = {
+        let d = h.app.view.as_ref().unwrap().diff.as_ref().unwrap();
+        let diff = d.diff.as_ref().unwrap();
+        d.rows
+            .iter()
+            .position(
+                |r| matches!(r, crate::app::view::DiffRow::Line(hh, l) if diff.hunks[*hh].lines[*l].text == "delta"),
+            )
+            .unwrap()
+    };
+    h.app.view.as_mut().unwrap().diff.as_mut().unwrap().list.sel = target;
+    h.key(KeyCode::Char(' '));
+    h.settle();
+    let out = cli::run(&GitCmd::new(&a, ["show", ":app.txt"])).unwrap();
+    assert_eq!(out.stdout, "alpha\nbeta\ngamma\ndelta\n");
+    assert_eq!(h.app.view.as_ref().unwrap().status.staged.len(), 1);
+
+    // Write a message and commit with Ctrl+S.
+    h.key(KeyCode::Char('c'));
+    assert_eq!(h.app.focus, crate::ui::hit::Pane::Message);
+    for ch in "Add delta".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    h.key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.settle();
+    let screen = h.draw();
+    assert!(screen.contains("Add delta"), "new commit missing:\n{screen}");
+    assert!(h.app.view.as_ref().unwrap().message.is_blank());
+
+    // Right-click a commit: the context menu offers history operations.
+    let v = h.app.view.as_ref().unwrap();
+    let commit_row = usize::from(v.has_wip_row()) + 1;
+    h.click_hit(Hit::GraphRow(commit_row), MouseButton::Right);
+    let screen = h.draw();
+    assert!(
+        screen.contains("Cherry-Pick") && screen.contains("Revert") && screen.contains("Reset main to Here"),
+        "{screen}"
+    );
+    h.key(KeyCode::Esc);
+    assert!(h.app.modals.is_empty());
+
+    // Remove the second clone from the list: files stay.
+    let row_b = h
+        .app
+        .tree_rows
+        .iter()
+        .position(
+            |r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry, .. } if h.app.entries[*entry].path == b),
+        )
+        .unwrap();
+    h.app.focus = crate::ui::hit::Pane::Repos;
+    h.app.tree_list.sel = row_b;
+    h.key(KeyCode::Char('x'));
+    assert!(matches!(h.app.modals.last(), Some(Modal::Confirm(_))));
+    h.key(KeyCode::Enter);
+    assert!(b.exists());
+    assert!(!h.app.entries.iter().any(|e| e.path == b));
+
+    // Add it back via the Add Existing form, then delete it from disk with typed confirmation.
+    h.key(KeyCode::Char('a'));
+    if let Some(Modal::Form(f)) = h.app.modals.last_mut() {
+        f.fields[0].input.set(b.display().to_string());
+    } else {
+        panic!("form expected");
+    }
+    h.key(KeyCode::Enter);
+    h.settle();
+    assert!(h.app.entries.iter().any(|e| e.path == b));
+    let row_b = h
+        .app
+        .tree_rows
+        .iter()
+        .position(
+            |r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry, .. } if h.app.entries[*entry].path == b),
+        )
+        .unwrap();
+    h.app.tree_list.sel = row_b;
+    h.key(KeyCode::Char('D'));
+    h.settle();
+    let screen = h.draw();
+    assert!(screen.contains("Type the folder name"), "{screen}");
+    h.key(KeyCode::Enter); // not typed yet: stays open
+    assert!(matches!(h.app.modals.last(), Some(Modal::Confirm(_))));
+    for ch in "widget-2".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    h.key(KeyCode::Enter);
+    h.settle();
+    assert!(!b.exists(), "folder should be deleted");
+    assert!(!h.app.entries.iter().any(|e| e.path == b));
+
+    // The registry on disk reflects the removal.
+    let saved = crate::config::Config::load(&config_path).unwrap();
+    assert_eq!(saved.repos.len(), 1);
+}
+
+#[test]
+fn watcher_refreshes_and_open_repo_can_be_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("solo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    assert!(h.app.view.as_ref().unwrap().status.is_clean());
+
+    // An external edit is picked up by the file watcher without any input.
+    std::fs::write(repo.join("b.txt"), "new\n").unwrap();
+    // Wait for both: a late refresh from opening the repo can show b.txt before the watcher's
+    // event arrives, so seeing the file alone does not prove the watcher works.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut saw_fs_event = false;
+    while Instant::now() < deadline {
+        if let Ok(ev) = h.rx.recv_timeout(Duration::from_millis(200)) {
+            saw_fs_event |= matches!(ev, AppEvent::FsChanged(_));
+            h.app.handle_event(ev);
+        }
+        let shows = h.app.view.as_ref().is_some_and(|v| v.status.unstaged.iter().any(|f| f.path == "b.txt"));
+        if saw_fs_event && shows {
+            break;
+        }
+    }
+    assert!(saw_fs_event, "no file-watcher event arrived");
+    assert!(h.app.view.as_ref().unwrap().status.unstaged.iter().any(|f| f.path == "b.txt"));
+
+    // Delete the repo that is currently open: its handles must be released first.
+    h.app.dispatch(crate::app::actions::Action::DeleteRepo { path: repo.clone(), worktree_of: None });
+    assert!(h.app.view.is_none(), "deleting the open repo closes it");
+    h.settle();
+    assert!(!repo.exists(), "folder should be gone");
+    assert!(h.app.entries.is_empty());
+}
+
+#[test]
+fn mouse_drag_resizes_panes_and_selects_diff_lines() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("drag");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    std::fs::write(repo.join("f.txt"), "1\n2\n3\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    std::fs::write(repo.join("f.txt"), "1\nA\nB\nC\n3\n").unwrap();
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+
+    let mouse = |h: &mut Harness, kind: MouseEventKind, x: u16, y: u16| {
+        h.app.handle_event(AppEvent::Input(Event::Mouse(MouseEvent {
+            kind,
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        })));
+        h.draw();
+    };
+
+    // Drag the Repos pane's right border 10 columns to the right.
+    let before = h.app.config.ui.repo_width;
+    let r = h.app.hits.rect_of(Hit::Splitter(crate::ui::hit::Split::Repos)).unwrap();
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y + 2);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + 10, r.y + 2);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 10, r.y + 2);
+    assert_eq!(h.app.config.ui.repo_width, before + 10);
+    // The new width is persisted.
+    assert_eq!(crate::config::Config::load(&config_path).unwrap().ui.repo_width, before + 10);
+
+    // Open the file's diff and drag-select the three added lines, then stage them.
+    let row = h
+        .app
+        .view
+        .as_ref()
+        .unwrap()
+        .detail_rows
+        .iter()
+        .position(|r| matches!(r, crate::app::view::DetailRow::File(..)))
+        .unwrap();
+    h.click_hit(Hit::DetailRow(row), MouseButton::Left);
+    h.settle();
+    let (first, last) = {
+        let d = h.app.view.as_ref().unwrap().diff.as_ref().unwrap();
+        let diff = d.diff.as_ref().unwrap();
+        let idx = |t: &str| {
+            d.rows
+                .iter()
+                .position(|r| matches!(r, crate::app::view::DiffRow::Line(a, b) if diff.hunks[*a].lines[*b].text == t))
+                .unwrap()
+        };
+        (idx("A"), idx("C"))
+    };
+    let r1 = h.app.hits.rect_of(Hit::DiffRow(first)).unwrap();
+    let r2 = h.app.hits.rect_of(Hit::DiffRow(last)).unwrap();
+    mouse(&mut h, MouseEventKind::Down(MouseButton::Left), r1.x + 5, r1.y);
+    mouse(&mut h, MouseEventKind::Drag(MouseButton::Left), r2.x + 5, r2.y);
+    mouse(&mut h, MouseEventKind::Up(MouseButton::Left), r2.x + 5, r2.y);
+    let sel = h.app.view.as_ref().unwrap().diff.as_ref().unwrap().selection();
+    assert_eq!(sel.len(), 3, "{sel:?}");
+    let screen = h.draw();
+    assert!(screen.contains("Stage Lines"), "{screen}");
+    h.click_hit(Hit::Button(crate::ui::hit::Button::DiffApplyLines), MouseButton::Left);
+    h.settle();
+    let out = cli::run(&GitCmd::new(&repo, ["show", ":f.txt"])).unwrap();
+    assert_eq!(out.stdout, "1\n2\nA\nB\nC\n3\n");
+}
+
+fn az_repo(project: &str, name: &str, size: u64) -> crate::azure::AzRepo {
+    crate::azure::AzRepo {
+        org: "contoso".into(),
+        project: project.into(),
+        name: name.into(),
+        https_url: format!("https://contoso@dev.azure.com/contoso/{project}/_git/{name}"),
+        ssh_url: format!("git@ssh.dev.azure.com:v3/contoso/{project}/{name}"),
+        default_branch: Some("main".into()),
+        size,
+    }
+}
+
+#[test]
+fn azure_devops_picker_fills_the_clone_form() {
+    let t = tempfile::tempdir().unwrap();
+    // One registered clone of contoso/Beam/Widget, so the picker can show it is already cloned.
+    let repo = t.path().join("widget-main");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["remote", "add", "origin", "https://contoso@dev.azure.com/contoso/Beam/_git/Widget"]);
+    let repo = crate::workspace::registry::normalize_path(&repo);
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.ui.azure_orgs = vec!["contoso".into()];
+    cfg.ui.last_clone_parent = Some(t.path().to_path_buf());
+    cfg.save(&config_path).unwrap();
+
+    let mut h = Harness::new(&config_path);
+    // Seed the session cache so nothing goes to the network.
+    h.app.azure_cache.insert(
+        "contoso".into(),
+        crate::azure::RepoList {
+            repos: vec![
+                az_repo("Beam", "Gadget", 3 * 1024 * 1024),
+                az_repo("Beam", "Widget", 1024),
+                az_repo("Core", "Tools", 0),
+            ],
+            auth: "Git Credential Manager",
+        },
+    );
+
+    // Clone form: the URL field offers Azure DevOps, the parent folder offers the folder picker.
+    h.app.set_focus(crate::ui::hit::Pane::Repos);
+    h.key(KeyCode::Char('c'));
+    let screen = h.draw();
+    assert!(screen.contains("Azure DevOps…") && screen.contains("Browse…"), "{screen}");
+
+    // Ctrl+O on the (focused, empty) URL field opens the picker, which loads the recent org.
+    h.key_mod(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let screen = h.draw();
+    assert!(screen.contains("Clone From Azure DevOps"), "{screen}");
+    assert!(screen.contains("Gadget") && screen.contains("Tools") && screen.contains("3.0 MB"), "{screen}");
+    assert!(screen.contains("● 1 clone"), "Widget is already cloned once: {screen}");
+    assert!(screen.contains("signed in with Git Credential Manager"), "{screen}");
+    assert!(screen.contains("3 of 3"), "{screen}");
+
+    // Filtering narrows the list; Enter fills the form underneath.
+    for c in "core".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    assert!(h.draw().contains("1 of 3"));
+    h.key(KeyCode::Enter);
+    let Some(Modal::Form(form)) = h.app.modals.last() else { panic!("expected the clone form") };
+    assert_eq!(h.app.modals.len(), 1, "picker closed, clone form remains");
+    assert_eq!(form.value(0), "https://contoso@dev.azure.com/contoso/Core/_git/Tools");
+    assert_eq!(form.value(2), "Tools", "folder name is suggested from the chosen repo");
+    assert_eq!(form.focus, 2);
+
+    // Picking again replaces the URL and re-suggests the folder (clicks, double-click to choose).
+    h.click_hit(Hit::Modal(crate::ui::hit::ModalHit::Browse(0)), MouseButton::Left);
+    let gadget = h.app.modals.iter().find_map(|m| match m {
+        Modal::Azure(p) => p.rows.iter().position(|&i| p.repos[i].name == "Gadget"),
+        _ => None,
+    });
+    let row = Hit::Modal(crate::ui::hit::ModalHit::Item(gadget.unwrap()));
+    h.click_hit(row, MouseButton::Left);
+    h.click_hit(row, MouseButton::Left);
+    let Some(Modal::Form(form)) = h.app.modals.last() else { panic!("expected the clone form") };
+    assert!(form.value(0).ends_with("/Beam/_git/Gadget"));
+    assert_eq!(form.value(2), "Gadget");
+
+    // Standalone: C in the Repos pane opens the picker; choosing opens a new Clone form.
+    std::fs::create_dir_all(t.path().join("Widget").join("taken")).unwrap();
+    h.key(KeyCode::Esc);
+    assert!(h.app.modals.is_empty());
+    h.key(KeyCode::Char('C'));
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    let Some(Modal::Form(form)) = h.app.modals.last() else { panic!("expected the clone form") };
+    assert!(form.value(0).ends_with("/Beam/_git/Widget"));
+    assert_eq!(form.value(2), "Widget-2", "a second clone gets a free folder name");
+    h.key(KeyCode::Esc);
+
+    // Errors are shown in the picker, not lost.
+    h.key(KeyCode::Char('C'));
+    if let Some(Modal::Azure(p)) = h.app.modals.last_mut() {
+        p.loading = Some("fabrikam".into());
+    }
+    h.app.handle_event(AppEvent::Job(crate::event::JobMsg::AzureRepos {
+        org: "fabrikam".into(),
+        result: Err("could not sign in to fabrikam: Azure CLI: az is not installed".into()),
+    }));
+    let screen = h.draw();
+    assert!(screen.contains("could not sign in to fabrikam"), "{screen}");
+}
+
+#[test]
+fn folder_picker_result_adds_existing_clone() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("picked");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    let config_path = t.path().join("cfg").join("config.toml");
+    crate::config::Config::default().save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+
+    h.key(KeyCode::Char('a'));
+    assert!(h.draw().contains("Browse…"));
+    let Some(Modal::Form(form)) = h.app.modals.last() else { panic!("expected the form") };
+    assert_eq!(form.browse_target(), Some((0, crate::app::modal::Browse::Folder)));
+    let title = form.title.clone();
+
+    // What the picker thread sends when the user chooses a folder: the repo is added at once.
+    h.app.picker_open = true;
+    h.app.handle_event(AppEvent::Job(crate::event::JobMsg::FolderPicked {
+        form: title,
+        field: 0,
+        path: Some(repo.clone()),
+    }));
+    assert!(!h.app.picker_open);
+    assert!(h.app.modals.is_empty(), "single-field form submits itself");
+    assert_eq!(h.app.entries.len(), 1);
+    assert_eq!(h.app.entries[0].path, crate::workspace::registry::normalize_path(&repo));
+
+    // A cancelled picker leaves the form as it was.
+    h.key(KeyCode::Char('a'));
+    let before = match h.app.modals.last() {
+        Some(Modal::Form(f)) => f.value(0),
+        _ => panic!(),
+    };
+    h.app.handle_event(AppEvent::Job(crate::event::JobMsg::FolderPicked {
+        form: "Add Existing Clone".into(),
+        field: 0,
+        path: None,
+    }));
+    match h.app.modals.last() {
+        Some(Modal::Form(f)) => assert_eq!(f.value(0), before),
+        _ => panic!("form should still be open"),
+    }
+}
+
+#[test]
+fn aliases_for_clones_and_groups() {
+    let t = tempfile::tempdir().unwrap();
+    let mut paths = Vec::new();
+    for name in ["widget-main", "widget-2"] {
+        let p = t.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        git(&p, &["init", "-q", "-b", "main"]);
+        git(&p, &["remote", "add", "origin", "https://dev.azure.com/contoso/Beam/_git/Widget"]);
+        paths.push(crate::workspace::registry::normalize_path(&p));
+    }
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    for p in &paths {
+        crate::workspace::registry::add(&mut cfg, p).unwrap();
+    }
+    cfg.ui.repo_width = 60;
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.set_focus(crate::ui::hit::Pane::Repos);
+    let row_of =
+        |h: &Harness, f: &dyn Fn(&crate::workspace::tree::TreeRow) -> bool| h.app.tree_rows.iter().position(f).unwrap();
+
+    // Alias the second clone with R on its row.
+    let i = row_of(&h, &|r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry: 1, .. }));
+    h.app.tree_list.sel = i;
+    h.key(KeyCode::Char('R'));
+    assert!(h.draw().contains("Set Alias for Clone"));
+    for c in "Hotfix Sandbox".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    let screen = h.draw();
+    assert!(screen.contains("Hotfix Sandbox  widget-2"), "alias shown with the real folder dimmed: {screen}");
+
+    // Alias the group from its context menu.
+    let g = row_of(&h, &|r| matches!(r, crate::workspace::tree::TreeRow::Group { .. }));
+    h.click_hit(Hit::TreeRow(g), MouseButton::Right);
+    let item = match h.app.modals.last() {
+        Some(Modal::Menu(m)) => m.items.iter().position(|i| i.label == "Set Group Alias…").unwrap(),
+        _ => panic!("expected the group menu"),
+    };
+    h.click_hit(Hit::Modal(crate::ui::hit::ModalHit::Item(item)), MouseButton::Left);
+    for c in "Widget (Prod)".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    let screen = h.draw();
+    assert!(screen.contains("Widget (Prod)  Widget  contoso/Beam"), "{screen}");
+
+    // The aliased clone sorts first, and the status bar uses the alias once it is open.
+    assert!(matches!(h.app.tree_rows[g + 1], crate::workspace::tree::TreeRow::Clone { entry: 1, .. }));
+    h.app.open_repo(paths[1].clone());
+    h.settle();
+    assert!(h.draw().lines().last().unwrap().contains(" Hotfix Sandbox "));
+
+    // Both aliases survive a restart.
+    let saved = crate::config::Config::load(&config_path).unwrap();
+    assert_eq!(saved.repos.iter().find(|r| r.path == paths[1]).unwrap().alias.as_deref(), Some("Hotfix Sandbox"));
+    assert_eq!(saved.group_aliases.get("dev.azure.com/contoso/beam/widget").map(String::as_str), Some("Widget (Prod)"));
+    let h2 = Harness::new(&config_path);
+    assert_eq!(h2.app.entries.iter().find(|e| e.path == paths[1]).unwrap().display_name(), "Hotfix Sandbox");
+
+    // Clearing the text removes the alias.
+    let i = row_of(&h, &|r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry: 1, .. }));
+    h.app.tree_list.sel = i;
+    h.app.set_focus(crate::ui::hit::Pane::Repos);
+    h.key(KeyCode::Char('R'));
+    for _ in 0.."Hotfix Sandbox".len() {
+        h.key(KeyCode::Backspace);
+    }
+    h.key(KeyCode::Enter);
+    assert!(h.app.entries[1].alias.is_none());
+    assert!(!h.draw().contains("Hotfix Sandbox"));
+    assert!(!std::fs::read_to_string(&config_path).unwrap().contains("alias = "), "cleared aliases are not written");
+}
+
+fn mouse_at(h: &mut Harness, kind: MouseEventKind, x: u16, y: u16) {
+    h.app.handle_event(AppEvent::Input(Event::Mouse(MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    })));
+    h.draw();
+}
+
+#[test]
+fn history_columns_resize_and_tooltips() {
+    use crate::ui::hit::{Button, Column};
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("cols");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    git(&repo, &["config", "user.name", "Ada Lovelace-Byron"]);
+    std::fs::write(repo.join("a.txt"), "a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(
+        &repo,
+        &["commit", "-q", "-m", "A deliberately long commit summary that will not fit in a narrow message column"],
+    );
+    let repo = crate::workspace::registry::normalize_path(&repo);
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    // Room for the History columns to grow.
+    cfg.ui.show_repos = false;
+    cfg.ui.show_refs = false;
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+
+    let screen = h.draw();
+    // One lane: the graph is too narrow for its title, which is left out rather than clipped.
+    for title in ["Message", "SHA", "Author", "Date"] {
+        assert!(screen.contains(title), "missing {title} header: {screen}");
+    }
+    let author = h.app.areas.history_cols[Column::Author.index()].unwrap();
+    assert_eq!(author.1 - author.0, 14);
+
+    // Drag the Author divider 6 columns left: Author widens by 6 and the setting is saved.
+    let d = h.app.hits.rect_of(Hit::ColumnDivider(Column::Author)).unwrap();
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), d.x, d.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), d.x - 6, d.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), d.x - 6, d.y);
+    assert_eq!(h.app.config.ui.history.author, 20);
+    let author = h.app.areas.history_cols[Column::Author.index()].unwrap();
+    assert_eq!(author.1 - author.0, 20);
+    assert_eq!(crate::config::Config::load(&config_path).unwrap().ui.history.author, 20);
+
+    // Dragging can't crush the message column: a huge drag stops at the message minimum.
+    let d = h.app.hits.rect_of(Hit::ColumnDivider(Column::Author)).unwrap();
+    let graph_x = h.app.areas.history_cols[0].unwrap().0;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), d.x, d.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), graph_x + 1, d.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), graph_x + 1, d.y);
+    let msg = h.app.areas.history_cols[Column::Message.index()].unwrap();
+    assert!(msg.1 - msg.0 >= crate::ui::graph::MIN_MESSAGE as u16, "{msg:?}");
+    assert!(h.app.areas.history_cols[Column::Sha.index()].is_some(), "no column was pushed out");
+
+    // Double-clicking the divider restores the default width.
+    let d = h.app.hits.rect_of(Hit::ColumnDivider(Column::Author)).unwrap();
+    for _ in 0..2 {
+        mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), d.x, d.y);
+        mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), d.x, d.y);
+    }
+    assert_eq!(h.app.config.ui.history.author, 14);
+
+    // The graph column can be dragged wider than its lanes.
+    let d = h.app.hits.rect_of(Hit::ColumnDivider(Column::Graph)).unwrap();
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), d.x, d.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), d.x + 8, d.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), d.x + 8, d.y);
+    let g = h.app.areas.history_cols[0].unwrap();
+    assert_eq!(g.1 - g.0, h.app.config.ui.history.graph);
+    assert!(h.app.config.ui.history.graph >= 10);
+    assert!(h.draw().contains("Graph"), "the title appears once there is room");
+
+    // Right-click the header to hide the SHA column.
+    h.click_hit(Hit::ColumnHeader(Column::Message), MouseButton::Right);
+    let item = match h.app.modals.last() {
+        Some(Modal::Menu(m)) => m.items.iter().position(|i| i.label == "☑ SHA").unwrap(),
+        _ => panic!("expected the column menu"),
+    };
+    h.click_hit(Hit::Modal(crate::ui::hit::ModalHit::Item(item)), MouseButton::Left);
+    assert!(!h.app.config.ui.history.show_sha);
+    assert!(h.app.areas.history_cols[Column::Sha.index()].is_none());
+
+    // Tooltips: nothing until the mouse has rested, then the explanation appears.
+    let fetch = h.app.hits.rect_of(Hit::Button(Button::Fetch)).unwrap();
+    mouse_at(&mut h, MouseEventKind::Moved, fetch.x + 1, fetch.y);
+    assert!(!h.draw().contains("Fetch all remotes"), "no tooltip before the delay");
+    assert!(h.app.wake_after() <= crate::app::tooltip::TOOLTIP_DELAY + Duration::from_millis(10));
+    std::thread::sleep(crate::app::tooltip::TOOLTIP_DELAY + Duration::from_millis(50));
+    assert!(h.draw().contains("Fetch all remotes and prune deleted branches (f)"));
+
+    // Over a commit: the whole summary and the full author, which the columns truncate.
+    let row = h.app.hits.rect_of(Hit::GraphRow(0)).unwrap();
+    mouse_at(&mut h, MouseEventKind::Moved, row.x + 12, row.y);
+    if let Some(hv) = &mut h.app.hover {
+        hv.since -= Duration::from_secs(1);
+    }
+    let screen = h.draw();
+    assert!(screen.contains("A deliberately long commit summary that will not fit in a narrow message"), "{screen}");
+    assert!(screen.contains("Ada Lovelace-Byron"), "{screen}");
+
+    // A key press dismisses it; turning tooltips off suppresses them.
+    h.key(KeyCode::Down);
+    assert!(h.app.hover.is_none());
+    mouse_at(&mut h, MouseEventKind::Moved, fetch.x + 1, fetch.y);
+    h.app.config.ui.tooltips = false;
+    if let Some(hv) = &mut h.app.hover {
+        hv.since -= Duration::from_secs(1);
+    }
+    assert!(!h.draw().contains("Fetch all remotes"));
+}
+
+#[test]
+fn branch_tree_priority_and_submodule_names() {
+    let t = tempfile::tempdir().unwrap();
+    let sub = t.path().join("core-lib");
+    std::fs::create_dir_all(&sub).unwrap();
+    git(&sub, &["init", "-q", "-b", "main"]);
+    setup_repo(&sub);
+    std::fs::write(sub.join("x"), "x\n").unwrap();
+    git(&sub, &["add", "-A"]);
+    git(&sub, &["commit", "-q", "-m", "lib"]);
+
+    let repo = t.path().join("tree");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "master"]);
+    setup_repo(&repo);
+    std::fs::write(repo.join("a"), "a\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "root"]);
+    for b in ["feature/login", "feature/api", "feature/ui/menu", "release/2.10", "release/2.9", "bugfix/crash", "zeta"]
+    {
+        git(&repo, &["branch", b]);
+    }
+    git(&repo, &["checkout", "-q", "feature/login"]);
+    let sub_url = sub.to_string_lossy().replace('\\', "/");
+    git(&repo, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &sub_url, "libs/vendor/core-lib"]);
+    git(&repo, &["commit", "-q", "-m", "add submodule"]);
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.ui.collapsed_ref_sections.clear();
+    cfg.ui.show_repos = false;
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+
+    // The Branches pane, as text: the column between the borders.
+    let pane = |h: &mut Harness| -> Vec<String> {
+        let screen = h.draw();
+        let r = h.app.areas.refs;
+        screen
+            .lines()
+            .skip(r.y as usize + 1)
+            .take(r.height.saturating_sub(2) as usize)
+            .map(|l| {
+                l.chars().skip(r.x as usize + 1).take(r.width as usize - 2).collect::<String>().trim_end().to_string()
+            })
+            .collect()
+    };
+    let lines = pane(&mut h);
+    let local: Vec<&str> = lines
+        .iter()
+        .skip_while(|l| !l.contains("Local"))
+        .skip(1)
+        .take_while(|l| !l.contains("Remotes"))
+        .map(|l| l.split("  ").find(|s| !s.is_empty()).unwrap_or("").trim())
+        .collect();
+    assert_eq!(
+        local,
+        vec![
+            "master",
+            "▾ release",
+            "2.9",
+            "2.10",
+            "▾ bugfix",
+            "crash",
+            "▾ feature",
+            "▾ ui",
+            "menu",
+            "api",
+            "● login",
+            "zeta"
+        ],
+        "{lines:#?}"
+    );
+    assert!(lines.iter().any(|l| l.trim_start().starts_with("▣ core-lib")), "submodule shows its name: {lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("libs/vendor")), "not its path: {lines:#?}");
+
+    // Collapsing the folder holding HEAD hides its branches and marks it.
+    let feature = h
+        .app
+        .view
+        .as_ref()
+        .unwrap()
+        .ref_rows
+        .iter()
+        .position(|r| matches!(r, crate::app::view::RefRow::Folder { path, .. } if path == "feature"))
+        .unwrap();
+    // A click toggles a folder, like section headers.
+    h.click_hit(Hit::RefRow(feature), MouseButton::Left);
+    let lines = pane(&mut h);
+    let row = lines.iter().find(|l| l.contains("▸ feature")).expect("collapsed");
+    assert!(row.contains("● 3"), "{row}");
+    assert!(!lines.iter().any(|l| l.contains("login")));
+    assert!(h.app.config.ui.collapsed_ref_sections.iter().any(|k| k == "folder:L:feature"), "remembered");
+
+    // Filtering opens folders so matches are visible.
+    h.key(KeyCode::Char('/'));
+    for c in "log".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    let lines = pane(&mut h);
+    assert!(lines.iter().any(|l| l.contains("● login")), "{lines:#?}");
+    h.key(KeyCode::Esc);
+    h.key(KeyCode::Esc);
+
+    // Edit the priority list: bugfix first, then zeta.
+    let local_sec = h
+        .app
+        .view
+        .as_ref()
+        .unwrap()
+        .ref_rows
+        .iter()
+        .position(|r| matches!(r, crate::app::view::RefRow::Section(crate::app::view::RefSection::Local, _)))
+        .unwrap();
+    h.click_hit(Hit::RefRow(local_sec), MouseButton::Right);
+    let item = match h.app.modals.last() {
+        Some(Modal::Menu(m)) => m.items.iter().position(|i| i.label == "Priority Branches…").unwrap(),
+        _ => panic!("expected the Local menu"),
+    };
+    h.click_hit(Hit::Modal(crate::ui::hit::ModalHit::Item(item)), MouseButton::Left);
+    h.key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL);
+    for c in "bugfix/*, zeta".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    assert_eq!(h.app.config.ui.priority_branches, vec!["bugfix/*".to_string(), "zeta".to_string()]);
+    let lines = pane(&mut h);
+    let first: Vec<&str> = lines
+        .iter()
+        .skip_while(|l| !l.contains("Local"))
+        .skip(1)
+        .take(3)
+        .map(|l| l.split("  ").find(|s| !s.is_empty()).unwrap_or("").trim())
+        .collect();
+    assert_eq!(first, vec!["▾ bugfix", "crash", "zeta"], "{lines:#?}");
+    assert_eq!(
+        crate::config::Config::load(&config_path).unwrap().ui.priority_branches,
+        vec!["bugfix/*".to_string(), "zeta".to_string()]
+    );
+}
