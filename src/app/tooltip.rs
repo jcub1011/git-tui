@@ -86,6 +86,14 @@ impl App {
                 Button::Pop => "Apply the most recent stash and drop it",
                 Button::StageAll => "Stage every change (S in Changes)",
                 Button::UnstageAll => "Unstage everything (U in Changes)",
+                Button::StageSelected => {
+                    "Stage the selected files (s) · Shift+click, drag, or Ctrl+click to select several"
+                }
+                Button::UnstageSelected => {
+                    "Unstage the selected files (u) · Shift+click, drag, or Ctrl+click to select several"
+                }
+                Button::DiscardSelected => "Discard changes to the selected files (d, confirms)",
+                Button::DiscardAll => "Discard every unstaged change, deleting untracked files (confirms)",
                 Button::Commit => "Commit the staged changes (Ctrl+S in the message)",
                 Button::ToggleAmend => "Amend the last commit instead of making a new one (A in Changes)",
                 Button::SeqContinue => "Continue the merge, rebase, cherry-pick, or revert after resolving conflicts",

@@ -8,7 +8,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit, Pane};
-use super::{DIM, fit, pane_block, sel_style, title_buttons};
+use super::{DIM, fit, pane_block, sel_style, spin_frame, title_buttons};
 use crate::app::App;
 use crate::git::read::RepoOpState;
 use crate::workspace::registry::same_path;
@@ -91,7 +91,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                     // A single-clone group has no header, so show the repo name if it differs.
                     extra.push(Span::styled(format!(" ({})", r.name), Style::default().fg(DIM)));
                 }
-                (l, badges(e))
+                let spin = app.syncing(&e.path).map(|_| spin_frame(app.spinner));
+                (l, badges(e, spin))
             }
             TreeRow::Worktree { entry, wt, depth } => {
                 let e = &app.entries[*entry];
@@ -123,7 +124,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
-fn badges(e: &crate::workspace::RepoEntry) -> Vec<Span<'static>> {
+/// `spin` is the spinner glyph to show while a fetch/pull/push runs against the clone.
+fn badges(e: &crate::workspace::RepoEntry, spin: Option<&'static str>) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     if e.missing {
         out.push(Span::styled("missing", Style::default().fg(Color::Red)));
@@ -139,6 +141,9 @@ fn badges(e: &crate::workspace::RepoEntry) -> Vec<Span<'static>> {
         out.push(Span::styled(format!("{} ", s.state.label()), Style::default().fg(Color::LightRed)));
     }
     out.push(Span::styled(fit(&s.head.label(), 18), Style::default().fg(Color::Gray)));
+    if let Some(spin) = spin {
+        out.push(Span::styled(format!(" {spin}"), Style::default().fg(Color::Yellow)));
+    }
     if s.ahead > 0 {
         out.push(Span::styled(format!(" ↑{}", s.ahead), Style::default().fg(Color::Green)));
     }

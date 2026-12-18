@@ -589,6 +589,25 @@ impl App {
         let p = v.path.clone();
         let unborn = v.is_unborn();
         let mut items = Vec::new();
+        if v.has_multi_select() {
+            let files = |n: usize| if n == 1 { "1 File".to_string() } else { format!("{n} Files") };
+            let to_stage = v.selected_files(&[FileSection::Unstaged, FileSection::Conflicted]).len();
+            let to_unstage = v.selected_files(&[FileSection::Staged]).len();
+            let to_discard = v.selected_files(&[FileSection::Unstaged]).len();
+            if to_stage > 0 {
+                items.push(MenuItem::new(format!("Stage {}", files(to_stage)), Action::StageSelected));
+            }
+            if to_unstage > 0 {
+                items.push(MenuItem::new(format!("Unstage {}", files(to_unstage)), Action::UnstageSelected));
+            }
+            if to_discard > 0 {
+                items.push(MenuItem::danger(format!("Discard {}…", files(to_discard)), Action::DiscardSelected));
+            }
+            if !items.is_empty() {
+                self.push_menu("", x, y, items);
+            }
+            return;
+        }
         match &row {
             DetailRow::Header(FileSection::Unstaged, _) => {
                 items.push(MenuItem::new("Stage All", Action::run(ops::stage_all(&p), &p)));
@@ -640,6 +659,18 @@ impl App {
     pub fn detail_activate(&mut self, idx: usize) {
         let Some(v) = &self.view else { return };
         let Some(row) = v.detail_rows.get(idx).cloned() else { return };
+        if v.has_multi_select() {
+            // A file range moves the way the cursor's section does.
+            match row {
+                DetailRow::Header(FileSection::Unstaged | FileSection::Conflicted, _)
+                | DetailRow::File(FileSection::Unstaged | FileSection::Conflicted, _) => self.stage_selected(true),
+                DetailRow::Header(FileSection::Staged, _) | DetailRow::File(FileSection::Staged, _) => {
+                    self.stage_selected(false)
+                }
+                _ => {}
+            }
+            return;
+        }
         match row {
             DetailRow::Header(FileSection::Unstaged, _) => self.stage_selected(true),
             DetailRow::Header(FileSection::Staged, _) => self.stage_selected(false),

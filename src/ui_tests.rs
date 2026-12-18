@@ -901,3 +901,312 @@ fn branch_tree_priority_and_submodule_names() {
         vec!["bugfix/*".to_string(), "zeta".to_string()]
     );
 }
+
+/// Staged paths, sorted, as git sees them.
+fn staged_paths(repo: &Path) -> Vec<String> {
+    let out = cli::run(&GitCmd::new(repo, ["diff", "--cached", "--name-only"])).unwrap();
+    out.stdout.lines().map(str::to_string).collect()
+}
+
+#[test]
+fn file_ranges_stage_and_unstage_together() {
+    use crate::app::view::{DetailRow, FileSection};
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("ranges");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        std::fs::write(repo.join(f), "1\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for f in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        std::fs::write(repo.join(f), "2\n").unwrap();
+    }
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    let row_of = |h: &Harness, sec: FileSection, path: &str| {
+        let v = h.app.view.as_ref().unwrap();
+        v.detail_rows
+            .iter()
+            .position(|r| {
+                matches!(r, DetailRow::File(s, _) if *s == sec) && v.detail_row_path(r).as_deref() == Some(path)
+            })
+            .unwrap_or_else(|| panic!("{path} not in {sec:?}"))
+    };
+
+    // Keyboard: Shift+Down twice from a.txt selects a..c; `s` stages exactly those.
+    h.key(KeyCode::Char('4'));
+    let a = row_of(&h, FileSection::Unstaged, "a.txt");
+    h.app.view.as_mut().unwrap().detail_list.sel = a;
+    h.key_mod(KeyCode::Down, KeyModifiers::SHIFT);
+    h.key_mod(KeyCode::Down, KeyModifiers::SHIFT);
+    assert_eq!(h.app.view.as_ref().unwrap().detail_range(), Some((a, a + 2)));
+    h.key(KeyCode::Char('s'));
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["a.txt", "b.txt", "c.txt"]);
+    assert_eq!(h.app.view.as_ref().unwrap().detail_anchor, None);
+
+    // Mouse: drag from staged a.txt to b.txt, then `u` unstages both.
+    let r1 = h.app.hits.rect_of(Hit::DetailRow(row_of(&h, FileSection::Staged, "a.txt"))).unwrap();
+    let r2 = h.app.hits.rect_of(Hit::DetailRow(row_of(&h, FileSection::Staged, "b.txt"))).unwrap();
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r1.x + 3, r1.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r2.x + 3, r2.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r2.x + 3, r2.y);
+    assert!(h.app.view.as_ref().unwrap().detail_anchor.is_some());
+    h.key(KeyCode::Char('u'));
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["c.txt"]);
+
+    // A range over unstaged files, the Staged header and a staged file: `s` stages only the
+    // unstaged files in it, never "everything".
+    let b = row_of(&h, FileSection::Unstaged, "b.txt");
+    let c = row_of(&h, FileSection::Staged, "c.txt");
+    {
+        let v = h.app.view.as_mut().unwrap();
+        v.detail_anchor = Some(b);
+        v.detail_list.sel = c;
+    }
+    h.key(KeyCode::Char('s'));
+    h.settle();
+    // b and d were the unstaged files from b's row on; a sits above the range.
+    assert_eq!(staged_paths(&repo), ["b.txt", "c.txt", "d.txt"]);
+}
+
+#[test]
+fn fetch_in_progress_is_shown_in_branches_and_repos() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("syncing");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    std::fs::write(repo.join("f.txt"), "1\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    assert!(!h.draw().contains("Fetching…"));
+
+    // A fetch in flight for this repo (inserted directly so it never finishes mid-test).
+    h.app.running.insert(
+        u64::MAX,
+        crate::app::RunningOp {
+            label: "Fetch all".into(),
+            repo: repo.clone(),
+            after: crate::app::actions::After::Nothing,
+            sync: Some(crate::git::ops::SyncKind::Fetch),
+        },
+    );
+    let spin = crate::ui::spin_frame(h.app.spinner);
+    let screen = h.draw();
+    assert!(screen.contains(&format!("{spin} Fetching…")), "{screen}");
+    // The Repos pane row for the clone shows the spinner next to its branch.
+    assert!(screen.contains(&format!("main {spin}")), "{screen}");
+
+    h.app.running.clear();
+    let screen = h.draw();
+    assert!(!screen.contains("Fetching…"), "{screen}");
+}
+
+#[test]
+fn ctrl_click_toggles_individual_files() {
+    use crate::app::view::{DetailRow, FileSection};
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("picks");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    let names = ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"];
+    for f in names {
+        std::fs::write(repo.join(f), "1\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for f in names {
+        std::fs::write(repo.join(f), "2\n").unwrap();
+    }
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    let row_of = |h: &Harness, path: &str| {
+        let v = h.app.view.as_ref().unwrap();
+        v.detail_rows
+            .iter()
+            .position(|r| {
+                matches!(r, DetailRow::File(FileSection::Unstaged, _)) && v.detail_row_path(r).as_deref() == Some(path)
+            })
+            .unwrap()
+    };
+    let click = |h: &mut Harness, path: &str, modifiers: KeyModifiers| {
+        let r = h.app.hits.rect_of(Hit::DetailRow(row_of(h, path))).unwrap();
+        for kind in [MouseEventKind::Down(MouseButton::Left), MouseEventKind::Up(MouseButton::Left)] {
+            h.app.handle_event(AppEvent::Input(Event::Mouse(MouseEvent {
+                kind,
+                column: r.x + 3,
+                row: r.y,
+                modifiers,
+            })));
+        }
+        // Keep successive clicks on one row from counting as a double-click.
+        h.app.last_click = None;
+        h.draw();
+    };
+
+    // Click a, Ctrl+click c and e: a stays selected alongside them.
+    click(&mut h, "a.txt", KeyModifiers::NONE);
+    click(&mut h, "c.txt", KeyModifiers::CONTROL);
+    click(&mut h, "e.txt", KeyModifiers::CONTROL);
+    // The row under the cursor shows its own selection state: selected rows (cursor included)
+    // get the selection background, and the cursor is marked with ▸.
+    let cell = |h: &Harness, path: &str, dx: u16| {
+        let r = h.app.hits.rect_of(Hit::DetailRow(row_of(h, path))).unwrap();
+        h.term.backend().buffer()[(r.x + dx, r.y)].clone()
+    };
+    use crate::ui::{RANGE_BG, SEL_FOCUSED};
+    assert_eq!(cell(&h, "e.txt", 6).bg, SEL_FOCUSED, "selected cursor row");
+    assert_eq!(cell(&h, "e.txt", 0).symbol(), "▸");
+    assert_eq!(cell(&h, "a.txt", 6).bg, SEL_FOCUSED, "selected row");
+    assert_ne!(cell(&h, "b.txt", 6).bg, SEL_FOCUSED, "unselected row");
+    // Ctrl+click e again removes it: the cursor stays there but the row no longer looks selected.
+    click(&mut h, "e.txt", KeyModifiers::CONTROL);
+    assert_eq!(cell(&h, "e.txt", 6).bg, RANGE_BG, "unselected cursor row");
+    assert_eq!(cell(&h, "e.txt", 0).symbol(), "▸");
+    h.key(KeyCode::Char('s'));
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["a.txt", "c.txt"]);
+    assert!(!h.app.view.as_ref().unwrap().has_multi_select());
+
+    // A Shift range plus a Ctrl+click outside it: both are kept.
+    click(&mut h, "b.txt", KeyModifiers::NONE);
+    h.key_mod(KeyCode::Down, KeyModifiers::SHIFT);
+    click(&mut h, "e.txt", KeyModifiers::CONTROL);
+    h.key(KeyCode::Char('s'));
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["a.txt", "b.txt", "c.txt", "d.txt", "e.txt"]);
+
+    // A plain click drops the picks.
+    git(&repo, &["reset", "-q"]);
+    h.app.refresh(false);
+    h.settle();
+    click(&mut h, "a.txt", KeyModifiers::NONE);
+    click(&mut h, "b.txt", KeyModifiers::CONTROL);
+    assert!(h.app.view.as_ref().unwrap().has_multi_select());
+    click(&mut h, "d.txt", KeyModifiers::NONE);
+    assert!(!h.app.view.as_ref().unwrap().has_multi_select());
+}
+
+#[test]
+fn selection_and_discard_buttons() {
+    use crate::app::view::{DetailRow, FileSection};
+    use crate::ui::hit::Button;
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("buttons");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    for f in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(repo.join(f), "1\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for f in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(repo.join(f), "2\n").unwrap();
+    }
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    let row_of = |h: &Harness, sec: FileSection, path: &str| {
+        let v = h.app.view.as_ref().unwrap();
+        v.detail_rows
+            .iter()
+            .position(|r| {
+                matches!(r, DetailRow::File(s, _) if *s == sec) && v.detail_row_path(r).as_deref() == Some(path)
+            })
+            .unwrap()
+    };
+    let screen = h.draw();
+    for label in ["Stage All", "Discard All", "Stage (", "Unstage (0)", "Discard ("] {
+        assert!(screen.contains(label), "{label} missing:\n{screen}");
+    }
+
+    // With the cursor on the Unstaged header nothing is selected: Stage Selected must not
+    // behave like Stage All.
+    let header = h
+        .app
+        .view
+        .as_ref()
+        .unwrap()
+        .detail_rows
+        .iter()
+        .position(|r| matches!(r, DetailRow::Header(FileSection::Unstaged, _)))
+        .unwrap();
+    h.app.view.as_mut().unwrap().detail_list.sel = header;
+    h.draw();
+    h.click_hit(Hit::Button(Button::StageSelected), MouseButton::Left);
+    h.settle();
+    assert!(staged_paths(&repo).is_empty());
+
+    // Select a and c, then Stage Selected stages just those.
+    {
+        let a = row_of(&h, FileSection::Unstaged, "a.txt");
+        let c = row_of(&h, FileSection::Unstaged, "c.txt");
+        let v = h.app.view.as_mut().unwrap();
+        v.detail_list.sel = a;
+        v.toggle_pick(c);
+    }
+    h.draw();
+    assert!(h.draw().contains("Stage (2)"));
+    h.click_hit(Hit::Button(Button::StageSelected), MouseButton::Left);
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["a.txt", "c.txt"]);
+
+    // Unstage Selected on the cursor's staged file.
+    let c = row_of(&h, FileSection::Staged, "c.txt");
+    h.app.view.as_mut().unwrap().detail_list.sel = c;
+    h.draw();
+    h.click_hit(Hit::Button(Button::UnstageSelected), MouseButton::Left);
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["a.txt"]);
+
+    // Discard Selected asks first and discards just the selected file.
+    let b = row_of(&h, FileSection::Unstaged, "b.txt");
+    h.app.view.as_mut().unwrap().detail_list.sel = b;
+    h.draw();
+    h.click_hit(Hit::Button(Button::DiscardSelected), MouseButton::Left);
+    let Some(Modal::Confirm(c)) = h.app.modals.last() else { panic!("no confirmation") };
+    assert!(c.lines.iter().any(|l| l.contains("b.txt")) && !c.lines.iter().any(|l| l.contains("c.txt")));
+    h.app.modals.clear();
+    h.draw();
+
+    // Discard All asks about every unstaged file.
+    h.click_hit(Hit::Button(Button::DiscardAll), MouseButton::Left);
+    let Some(Modal::Confirm(c)) = h.app.modals.last() else { panic!("no confirmation") };
+    assert!(c.lines.iter().any(|l| l.contains("b.txt")) && c.lines.iter().any(|l| l.contains("c.txt")));
+}

@@ -44,6 +44,13 @@ pub const LANE_COLORS: [Color; 8] = [
     Color::LightMagenta,
 ];
 
+const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
+
+/// The spinner glyph for animation frame `n` (`App::spinner`).
+pub fn spin_frame(n: usize) -> &'static str {
+    SPIN[n % SPIN.len()]
+}
+
 pub fn sel_style(focused: bool) -> Style {
     Style::default().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED })
 }

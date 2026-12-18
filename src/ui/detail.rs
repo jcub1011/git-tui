@@ -9,7 +9,9 @@ use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit, Pane};
 use super::repos::render_row;
-use super::{ACCENT, DIM, button_style, date_time, draw_spans, fit_left, kind_color, pane_block, rel_time, sel_style};
+use super::{
+    ACCENT, DIM, RANGE_BG, button_style, date_time, draw_spans, fit_left, kind_color, pane_block, rel_time, sel_style,
+};
 use crate::app::App;
 use crate::app::view::{DetailMode, DetailRow, FileSection};
 use crate::git::read::{RepoOpState, short};
@@ -130,6 +132,13 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
 fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Detail;
     let Some(v) = &mut app.view else { return };
+    // In the staging view the last row is a bar of buttons acting on the selected files.
+    let mut area = area;
+    if matches!(v.detail, DetailMode::Wip) && area.height >= 3 {
+        area.height -= 1;
+        let bar = Rect { y: area.y + area.height, height: 1, ..area };
+        draw_selection_bar(f, &mut app.hits, v, bar);
+    }
     let h = area.height as usize;
     v.detail_list.height = h;
     let len = v.detail_rows.len();
@@ -139,34 +148,62 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
     }
     let w = area.width as usize;
     let mut buttons: Vec<(Rect, Hit)> = Vec::new();
+    // With several files selected, the background shows what is selected (so toggling the row
+    // under the cursor stays visible) and the cursor is a ▸ marker plus, on an unselected row,
+    // a faint background.
+    let multi = v.has_multi_select();
     for (vis, idx) in (v.detail_list.offset..len).take(h).enumerate() {
         let rect = Rect { x: area.x, y: area.y + vis as u16, width: area.width, height: 1 };
         let row = &v.detail_rows[idx];
-        let base = if idx == v.detail_list.sel { sel_style(focused) } else { Style::default() };
+        let cursor = idx == v.detail_list.sel;
+        let selected = matches!(row, DetailRow::File(..)) && v.in_detail_selection(idx);
+        let base = if !multi {
+            if cursor { sel_style(focused) } else { Style::default() }
+        } else if selected {
+            sel_style(focused)
+        } else if cursor {
+            Style::default().bg(RANGE_BG)
+        } else {
+            Style::default()
+        };
+        let lead = if multi && cursor {
+            Span::styled("▸ ", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD))
+        } else {
+            Span::raw("  ")
+        };
         match row {
             DetailRow::Header(sec, n) => {
-                let (title, color, btn) = match sec {
-                    FileSection::Conflicted => ("Conflicts", Color::LightRed, None),
-                    FileSection::Unstaged => {
-                        ("Unstaged", Color::Yellow, (*n > 0).then_some((" Stage All ", Button::StageAll)))
-                    }
-                    FileSection::Staged => {
-                        ("Staged", Color::Green, (*n > 0).then_some((" Unstage All ", Button::UnstageAll)))
-                    }
-                    FileSection::Commit => ("Changed Files", Color::Gray, None),
+                // (label, button, danger), most important first.
+                let (title, color, mut btns): (_, _, Vec<(&str, Button, bool)>) = match sec {
+                    FileSection::Conflicted => ("Conflicts", Color::LightRed, vec![]),
+                    FileSection::Unstaged => (
+                        "Unstaged",
+                        Color::Yellow,
+                        vec![(" Stage All ", Button::StageAll, false), (" Discard All ", Button::DiscardAll, true)],
+                    ),
+                    FileSection::Staged => ("Staged", Color::Green, vec![(" Unstage All ", Button::UnstageAll, false)]),
+                    FileSection::Commit => ("Changed Files", Color::Gray, vec![]),
                 };
+                if *n == 0 {
+                    btns.clear();
+                }
                 let left = vec![
                     Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD)),
                     Span::styled(format!(" ({n})"), Style::default().fg(DIM)),
                 ];
                 render_row(f, rect, base, left, vec![], w);
-                if let Some((label, b)) = btn {
+                // Right-aligned, one column apart; the least important are dropped when narrow.
+                let width_of = |bs: &[(&str, Button, bool)]| bs.iter().map(|(l, ..)| l.width() as u16 + 1).sum::<u16>();
+                while !btns.is_empty() && area.width < width_of(&btns) + 14 {
+                    btns.pop();
+                }
+                let mut x = (area.x + area.width + 1).saturating_sub(width_of(&btns));
+                for (label, b, danger) in btns {
                     let bw = label.width() as u16;
-                    if area.width > bw + 14 {
-                        let br = Rect { x: area.x + area.width - bw, y: rect.y, width: bw, height: 1 };
-                        f.render_widget(Paragraph::new(Span::styled(label, button_style(false))), br);
-                        buttons.push((br, Hit::Button(b)));
-                    }
+                    let br = Rect { x, y: rect.y, width: bw, height: 1 };
+                    f.render_widget(Paragraph::new(Span::styled(label, button_style(danger))), br);
+                    buttons.push((br, Hit::Button(b)));
+                    x += bw + 1;
                 }
             }
             DetailRow::File(..) => {
@@ -177,7 +214,7 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
                 };
                 let kind = if e.kind == '?' { 'A' } else { e.kind };
                 let mut left = vec![
-                    Span::raw("  "),
+                    lead,
                     Span::styled(
                         format!("{kind} "),
                         Style::default().fg(kind_color(e.kind)).add_modifier(Modifier::BOLD),
@@ -199,6 +236,34 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
     for (r, hit) in buttons {
         app.hits.add(r, hit);
     }
+}
+
+/// Buttons for the selected files: the Shift/Ctrl selection, or the file under the cursor.
+/// Each shows how many selected files it applies to and is dimmed when that is none.
+fn draw_selection_bar(f: &mut Frame, hits: &mut crate::ui::hit::HitMap, v: &crate::app::view::RepoView, bar: Rect) {
+    let counts = [
+        (
+            v.selected_files(&[FileSection::Unstaged, FileSection::Conflicted]).len(),
+            "Stage",
+            Button::StageSelected,
+            false,
+        ),
+        (v.selected_files(&[FileSection::Staged]).len(), "Unstage", Button::UnstageSelected, false),
+        (v.selected_files(&[FileSection::Unstaged]).len(), "Discard", Button::DiscardSelected, true),
+    ];
+    let label = |verb: &str, n: usize, long: bool| {
+        if long { format!(" {verb} Selected ({n}) ") } else { format!(" {verb} ({n}) ") }
+    };
+    // Long labels when they fit, else short ones (clipped at the edge if even those don't).
+    let long_w: usize = counts.iter().map(|(n, verb, ..)| label(verb, *n, true).width() + 1).sum();
+    let long = long_w <= bar.width as usize;
+    let mut parts: Vec<(String, Style, Option<Hit>)> = Vec::new();
+    for (n, verb, b, danger) in counts {
+        let style = if n == 0 { button_style(false).fg(DIM) } else { button_style(danger) };
+        parts.push((label(verb, n, long), style, Some(Hit::Button(b))));
+        parts.push((" ".into(), Style::default(), None));
+    }
+    draw_spans(f, hits, bar.x, bar.y, bar.x + bar.width, &parts);
 }
 
 fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {

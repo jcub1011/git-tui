@@ -8,7 +8,7 @@ use ratatui::crossterm::event::{
 
 use super::actions::{Action, AliasTarget, FormKind};
 use super::modal::{AzureFocus, AzurePicker, FieldKind, Modal};
-use super::view::{DiffRow, RefRow};
+use super::view::{DetailMode, DiffRow, RefRow};
 use super::{App, Drag};
 use crate::git::ops;
 use crate::ui::hit::{Button, Column, Hit, ModalHit, Pane, Split};
@@ -456,7 +456,17 @@ impl App {
     fn detail_key(&mut self, k: KeyEvent) {
         let Some(v) = &mut self.view else { return };
         let len = v.detail_rows.len();
+        // Shift+arrows extend a file-range selection, like the diff pane's line ranges.
+        if k.modifiers.contains(KeyModifiers::SHIFT) && matches!(k.code, KeyCode::Up | KeyCode::Down) {
+            if matches!(v.detail, DetailMode::Wip) && v.detail_anchor.is_none() {
+                v.detail_anchor = Some(v.detail_list.sel);
+            }
+            v.detail_list.move_by(if k.code == KeyCode::Up { -1 } else { 1 }, len);
+            self.open_selected_diff();
+            return;
+        }
         if let Some(d) = Self::nav_delta(&k, v.detail_list.height) {
+            v.clear_multi_select();
             v.detail_list.move_by(d, len);
             self.open_selected_diff();
             return;
@@ -476,6 +486,18 @@ impl App {
             KeyCode::Char('U') => self.dispatch(Action::run(ops::unstage_all(&p, unborn), &p)),
             KeyCode::Char('d') => self.discard_selected(),
             KeyCode::Char('A') => self.dispatch(Action::ToggleAmend),
+            KeyCode::Char('v') => {
+                if let Some(v) = &mut self.view
+                    && matches!(v.detail, DetailMode::Wip)
+                {
+                    v.detail_anchor = if v.detail_anchor.is_some() { None } else { Some(sel) };
+                }
+            }
+            KeyCode::Esc => {
+                if let Some(v) = &mut self.view {
+                    v.clear_multi_select();
+                }
+            }
             KeyCode::Right | KeyCode::Char('l') => {
                 self.open_selected_diff();
                 self.set_focus(Pane::Diff);
@@ -797,7 +819,7 @@ impl App {
                 let double = matches!((self.last_click, hit), (Some((t, h0)), Some(h1)) if h0 == h1 && now.duration_since(t) < DOUBLE_CLICK);
                 self.last_click = if double { None } else { hit.map(|h| (now, h)) };
                 if let Some(h) = hit {
-                    self.left_click(h, x, y, double);
+                    self.left_click(h, x, y, double, m.modifiers);
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
@@ -842,7 +864,7 @@ impl App {
         }
     }
 
-    fn left_click(&mut self, hit: Hit, x: u16, y: u16, double: bool) {
+    fn left_click(&mut self, hit: Hit, x: u16, y: u16, double: bool, mods: KeyModifiers) {
         if !self.modals.is_empty() {
             return self.modal_click(hit, double);
         }
@@ -905,11 +927,29 @@ impl App {
             }
             Hit::DetailRow(i) => {
                 self.focus = Pane::Detail;
+                let shift = mods.contains(KeyModifiers::SHIFT);
+                let ctrl = mods.contains(KeyModifiers::CONTROL);
                 if let Some(v) = &mut self.view {
-                    v.detail_list.sel = i;
+                    let wip = matches!(v.detail, DetailMode::Wip);
+                    if ctrl && wip {
+                        // Ctrl+click adds or removes one file from the selection.
+                        v.toggle_pick(i);
+                    } else if shift && wip {
+                        // Shift+click extends a file range from the current cursor.
+                        if v.detail_anchor.is_none() {
+                            v.detail_anchor = Some(v.detail_list.sel);
+                        }
+                        v.detail_list.sel = i;
+                    } else {
+                        v.clear_multi_select();
+                        if wip {
+                            self.drag = Some(Drag::DetailSelect);
+                        }
+                        v.detail_list.sel = i;
+                    }
                 }
                 self.open_selected_diff();
-                if double {
+                if double && !shift && !ctrl {
                     self.detail_activate(i);
                 }
             }
@@ -953,11 +993,16 @@ impl App {
             }
             Hit::DetailRow(i) => {
                 self.focus = Pane::Detail;
-                if let Some(v) = &mut self.view {
+                if let Some(v) = &mut self.view
+                    && !v.in_detail_selection(i)
+                {
+                    // Keep an existing selection if the click is inside it.
+                    v.clear_multi_select();
                     v.detail_list.sel = i;
                 }
                 self.open_selected_diff();
-                self.detail_menu(i, x, y);
+                let sel = self.view.as_ref().map_or(i, |v| v.detail_list.sel);
+                self.detail_menu(sel, x, y);
             }
             Hit::DiffRow(i) => {
                 self.focus = Pane::Diff;
@@ -998,6 +1043,10 @@ impl App {
                     self.dispatch(Action::run(ops::stage_all(&p), &p));
                 }
             }
+            Button::StageSelected => self.stage_selected_files(true),
+            Button::UnstageSelected => self.stage_selected_files(false),
+            Button::DiscardSelected => self.discard_selected_files(),
+            Button::DiscardAll => self.discard_all(),
             Button::UnstageAll => {
                 if let Some(p) = path {
                     let unborn = self.view.as_ref().is_some_and(|v| v.is_unborn());
@@ -1186,20 +1235,20 @@ impl App {
                 };
                 let area = self.areas.diff;
                 let Some(d) = self.view.as_mut().and_then(|v| v.diff.as_mut()) else { return };
-                let target = match row {
-                    Some(i) => i,
-                    // Dragging past the edges scrolls.
-                    None if y < area.y + 1 => d.list.sel.saturating_sub(1),
-                    None if y >= area.y + area.height.saturating_sub(1) => {
-                        (d.list.sel + 1).min(d.rows.len().saturating_sub(1))
-                    }
-                    None => return,
+                drag_select(&mut d.list, &mut d.anchor, d.rows.len(), row, y, area);
+            }
+            Some(Drag::DetailSelect) => {
+                let row = match self.hits.at(x, y) {
+                    Some((_, Hit::DetailRow(i))) => Some(i),
+                    _ => None,
                 };
-                if target != d.list.sel && d.anchor.is_none() {
-                    d.anchor = Some(d.list.sel);
+                let area = self.areas.detail;
+                let Some(v) = self.view.as_mut() else { return };
+                let before = v.detail_list.sel;
+                drag_select(&mut v.detail_list, &mut v.detail_anchor, v.detail_rows.len(), row, y, area);
+                if v.detail_list.sel != before {
+                    self.open_selected_diff();
                 }
-                d.list.sel = target;
-                d.list.ensure_visible();
             }
             None => {}
         }
@@ -1291,4 +1340,27 @@ impl App {
             }
         }
     }
+}
+
+/// Extend a drag selection in a list to the row under the pointer (`row`), scrolling one row
+/// at a time when the pointer is dragged past the top or bottom edge of `area`.
+fn drag_select(
+    list: &mut super::view::ListState,
+    anchor: &mut Option<usize>,
+    len: usize,
+    row: Option<usize>,
+    y: u16,
+    area: ratatui::layout::Rect,
+) {
+    let target = match row {
+        Some(i) => i,
+        None if y < area.y + 1 => list.sel.saturating_sub(1),
+        None if y >= area.y + area.height.saturating_sub(1) => (list.sel + 1).min(len.saturating_sub(1)),
+        None => return,
+    };
+    if target != list.sel && anchor.is_none() {
+        *anchor = Some(list.sel);
+    }
+    list.sel = target;
+    list.ensure_visible();
 }

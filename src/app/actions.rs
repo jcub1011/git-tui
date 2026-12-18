@@ -362,6 +362,9 @@ impl App {
         let Some(row) = v.detail_rows.get(v.detail_list.sel).cloned() else { return };
         let path = v.path.clone();
         let unborn = v.is_unborn();
+        if v.has_multi_select() {
+            return self.stage_selected_files(stage);
+        }
         let op = match (row.clone(), stage) {
             (DetailRow::Header(FileSection::Unstaged, _), true) => Some(ops::stage_all(&path)),
             (DetailRow::Header(FileSection::Staged, _), false) => Some(ops::unstage_all(&path, unborn)),
@@ -383,16 +386,60 @@ impl App {
         }
     }
 
+    /// Stage (or unstage) just the selected files: the range and Ctrl+click picks, or the
+    /// cursor's file. Unlike [`Self::stage_selected`], a cursor on a section header selects
+    /// nothing, so this never means "all" (the header buttons rely on that).
+    pub fn stage_selected_files(&mut self, stage: bool) {
+        use super::view::FileSection;
+        let Some(v) = &self.view else { return };
+        let files = if stage {
+            v.selected_files(&[FileSection::Unstaged, FileSection::Conflicted])
+        } else {
+            v.selected_files(&[FileSection::Staged])
+        };
+        if files.is_empty() {
+            return;
+        }
+        let path = v.path.clone();
+        let paths: Vec<String> = files.iter().flat_map(paths_of).collect();
+        let op = if stage { ops::stage(&path, &paths) } else { ops::unstage(&path, &paths, v.is_unborn()) };
+        if let Some(v) = &mut self.view {
+            v.clear_multi_select();
+        }
+        self.run_op(op, path, After::Nothing);
+    }
+
+    /// Discard the selection, or every unstaged change when the cursor is on the Unstaged header.
     pub fn discard_selected(&mut self) {
         use super::view::{DetailRow, FileSection};
         let Some(v) = &self.view else { return };
         let Some(row) = v.detail_rows.get(v.detail_list.sel).cloned() else { return };
-        let path = v.path.clone();
         let files: Vec<_> = match row {
+            _ if v.has_multi_select() => v.selected_files(&[FileSection::Unstaged]),
             DetailRow::Header(FileSection::Unstaged, _) => v.status.unstaged.clone(),
             DetailRow::File(FileSection::Unstaged, i) => v.status.unstaged.get(i).cloned().into_iter().collect(),
             _ => return,
         };
+        self.confirm_discard(files);
+    }
+
+    /// Discard just the selected unstaged files (never "all"; see [`Self::stage_selected_files`]).
+    pub fn discard_selected_files(&mut self) {
+        let Some(v) = &self.view else { return };
+        let files = v.selected_files(&[super::view::FileSection::Unstaged]);
+        self.confirm_discard(files);
+    }
+
+    pub fn discard_all(&mut self) {
+        let Some(v) = &self.view else { return };
+        let files = v.status.unstaged.clone();
+        self.confirm_discard(files);
+    }
+
+    /// Ask before discarding the working-tree changes to `files` (deleting untracked ones).
+    fn confirm_discard(&mut self, files: Vec<crate::git::read::FileEntry>) {
+        let Some(v) = &self.view else { return };
+        let path = v.path.clone();
         if files.is_empty() {
             return;
         }

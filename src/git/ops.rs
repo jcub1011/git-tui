@@ -13,19 +13,43 @@ pub enum OpKind {
     Streaming,
 }
 
+/// Network operations that change a repo's ahead/behind counts, shown as in progress in the
+/// Branches and Repos panes while they run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncKind {
+    Fetch,
+    Pull,
+    Push,
+}
+
+impl SyncKind {
+    pub fn progress_label(self) -> &'static str {
+        match self {
+            Self::Fetch => "Fetching…",
+            Self::Pull => "Pulling…",
+            Self::Push => "Pushing…",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Op {
     pub label: String,
     pub cmds: Vec<GitCmd>,
     pub kind: OpKind,
+    pub sync: Option<SyncKind>,
 }
 
 impl Op {
     fn quick(label: impl Into<String>, cmds: Vec<GitCmd>) -> Self {
-        Self { label: label.into(), cmds, kind: OpKind::Quick }
+        Self { label: label.into(), cmds, kind: OpKind::Quick, sync: None }
     }
     fn streaming(label: impl Into<String>, cmds: Vec<GitCmd>) -> Self {
-        Self { label: label.into(), cmds, kind: OpKind::Streaming }
+        Self { label: label.into(), cmds, kind: OpKind::Streaming, sync: None }
+    }
+    fn syncs(mut self, kind: SyncKind) -> Self {
+        self.sync = Some(kind);
+        self
     }
 }
 
@@ -75,21 +99,23 @@ pub fn checkout_tracking(cwd: &Path, remote_branch: &str, local: &str) -> Op {
 // --- remotes ----------------------------------------------------------------------------------
 
 pub fn fetch_all(cwd: &Path) -> Op {
-    Op::streaming("Fetch all", vec![g(cwd, &["fetch", "--all", "--prune", "--progress"])])
+    Op::streaming("Fetch all", vec![g(cwd, &["fetch", "--all", "--prune", "--progress"])]).syncs(SyncKind::Fetch)
 }
 
 pub fn fetch_remote(cwd: &Path, remote: &str) -> Op {
     Op::streaming(format!("Fetch {remote}"), vec![g(cwd, &["fetch", "--prune", "--progress", remote])])
+        .syncs(SyncKind::Fetch)
 }
 
 pub fn pull(cwd: &Path) -> Op {
-    Op::streaming("Pull", vec![g(cwd, &["pull", "--progress"])])
+    Op::streaming("Pull", vec![g(cwd, &["pull", "--progress"])]).syncs(SyncKind::Pull)
 }
 
 /// Fast-forward a branch that is not checked out to its upstream.
 pub fn fast_forward(cwd: &Path, remote: &str, remote_branch: &str, local: &str) -> Op {
     let spec = format!("{remote_branch}:{local}");
     Op::streaming(format!("Fast-forward {local}"), vec![g(cwd, &["fetch", "--progress", remote, &spec])])
+        .syncs(SyncKind::Fetch)
 }
 
 /// Push `local` to `remote`/`remote_branch`, optionally recording it as the upstream.
@@ -103,7 +129,7 @@ pub fn push(cwd: &Path, remote: &str, local: &str, remote_branch: &str, set_upst
     }
     let spec = format!("refs/heads/{local}:refs/heads/{remote_branch}");
     args.extend([remote, spec.as_str()]);
-    Op::streaming(format!("Push {local} → {remote}/{remote_branch}"), vec![g(cwd, &args)])
+    Op::streaming(format!("Push {local} → {remote}/{remote_branch}"), vec![g(cwd, &args)]).syncs(SyncKind::Push)
 }
 
 pub fn delete_remote_branch(cwd: &Path, remote: &str, branch: &str) -> Op {

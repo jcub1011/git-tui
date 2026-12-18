@@ -97,7 +97,7 @@ pub enum RefRow {
     Submodule(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileSection {
     Conflicted,
     Unstaged,
@@ -274,6 +274,12 @@ pub struct RepoView {
     pub detail: DetailMode,
     pub detail_rows: Vec<DetailRow>,
     pub detail_list: ListState,
+    /// Start of a file-range selection in the staging lists (row index); the cursor is
+    /// `detail_list.sel`.
+    pub detail_anchor: Option<usize>,
+    /// Files picked one at a time with Ctrl+click, by section and path so they survive
+    /// refreshes. Together with the anchor range they make up the multi-file selection.
+    pub detail_picked: HashSet<(FileSection, String)>,
     pub message: TextArea,
     pub amend: bool,
 
@@ -318,6 +324,8 @@ impl RepoView {
             detail: DetailMode::Wip,
             detail_rows: Vec::new(),
             detail_list: ListState::default(),
+            detail_anchor: None,
+            detail_picked: HashSet::new(),
             message: TextArea::default(),
             amend: false,
             diff: None,
@@ -537,6 +545,8 @@ impl RepoView {
     pub fn rebuild_detail_rows(&mut self) {
         let prev = self.detail_rows.get(self.detail_list.sel).cloned();
         let prev_file = prev.as_ref().and_then(|r| self.detail_row_path(r));
+        let anchor = self.detail_anchor.and_then(|a| self.detail_rows.get(a).cloned());
+        let anchor_file = anchor.as_ref().and_then(|r| self.detail_row_path(r));
         self.detail_rows.clear();
         match &self.detail {
             DetailMode::Wip => {
@@ -559,17 +569,106 @@ impl RepoView {
         }
         // Keep the selection on the same file (in the same section) if it still exists, else
         // stay at the same index.
-        if let (Some(prev), Some(path)) = (prev, prev_file) {
-            let sec = match prev {
-                DetailRow::File(s, _) | DetailRow::Header(s, _) => s,
-            };
-            if let Some(i) = self.detail_rows.iter().position(|r| {
-                matches!(r, DetailRow::File(s, _) if *s == sec) && self.detail_row_path(r).as_deref() == Some(&path)
-            }) {
-                self.detail_list.sel = i;
+        if let Some(i) = self.find_file_row(prev.as_ref(), prev_file.as_deref()) {
+            self.detail_list.sel = i;
+        }
+        // The range anchor follows its file too, and is dropped once the file has left its
+        // section (e.g. after staging the range).
+        self.detail_anchor = match (&self.detail, anchor) {
+            (DetailMode::Wip, Some(DetailRow::Header(sec, _))) => {
+                self.detail_rows.iter().position(|r| matches!(r, DetailRow::Header(s, _) if *s == sec))
             }
+            (DetailMode::Wip, a) => self.find_file_row(a.as_ref(), anchor_file.as_deref()),
+            _ => None,
+        };
+        // Picked files drop out once they leave their section or the tree is clean of them.
+        if matches!(self.detail, DetailMode::Wip) {
+            let present: HashSet<(FileSection, String)> =
+                self.detail_rows.iter().filter_map(|r| self.pick_key(r)).collect();
+            self.detail_picked.retain(|k| present.contains(k));
+        } else {
+            self.detail_picked.clear();
         }
         self.detail_list.clamp(self.detail_rows.len());
+    }
+
+    /// The `detail_picked` key of a file row.
+    fn pick_key(&self, r: &DetailRow) -> Option<(FileSection, String)> {
+        match r {
+            DetailRow::File(sec, _) => self.detail_row_path(r).map(|p| (*sec, p)),
+            DetailRow::Header(..) => None,
+        }
+    }
+
+    /// Whether a range or Ctrl+click picks are active (rather than just the cursor row).
+    pub fn has_multi_select(&self) -> bool {
+        self.detail_anchor.is_some() || !self.detail_picked.is_empty()
+    }
+
+    pub fn clear_multi_select(&mut self) {
+        self.detail_anchor = None;
+        self.detail_picked.clear();
+    }
+
+    /// Ctrl+click: add or remove one file from the selection and move the cursor to it. Any
+    /// current range is kept (as picks), and so is the cursor file when this starts a
+    /// selection, so the click adds to what was already selected.
+    pub fn toggle_pick(&mut self, row: usize) {
+        let Some(key) = self.detail_rows.get(row).and_then(|r| self.pick_key(r)) else { return };
+        if let Some((a, b)) = self.detail_range() {
+            let keys: Vec<_> = (a..=b).filter_map(|i| self.pick_key(&self.detail_rows[i])).collect();
+            self.detail_picked.extend(keys);
+            self.detail_anchor = None;
+        } else if self.detail_picked.is_empty()
+            && let Some(cur) = self.detail_rows.get(self.detail_list.sel).and_then(|r| self.pick_key(r))
+            && cur != key
+        {
+            self.detail_picked.insert(cur);
+        }
+        if !self.detail_picked.remove(&key) {
+            self.detail_picked.insert(key);
+        }
+        self.detail_list.sel = row;
+    }
+
+    pub fn is_picked(&self, row: usize) -> bool {
+        self.detail_rows.get(row).and_then(|r| self.pick_key(r)).is_some_and(|k| self.detail_picked.contains(&k))
+    }
+
+    /// Row index of the file `path` in the same section as `row`.
+    fn find_file_row(&self, row: Option<&DetailRow>, path: Option<&str>) -> Option<usize> {
+        let (Some(row), Some(path)) = (row, path) else { return None };
+        let sec = match row {
+            DetailRow::File(s, _) | DetailRow::Header(s, _) => *s,
+        };
+        self.detail_rows.iter().position(|r| {
+            matches!(r, DetailRow::File(s, _) if *s == sec) && self.detail_row_path(r).as_deref() == Some(path)
+        })
+    }
+
+    /// The (first, last) rows of the file-range selection, or None without one.
+    pub fn detail_range(&self) -> Option<(usize, usize)> {
+        let a = self.detail_anchor?;
+        let c = self.detail_list.sel;
+        Some((a.min(c), a.max(c)))
+    }
+
+    /// Whether `row` is in the range or was picked with Ctrl+click.
+    pub fn in_detail_selection(&self, row: usize) -> bool {
+        self.detail_range().is_some_and(|(a, b)| row >= a && row <= b) || self.is_picked(row)
+    }
+
+    /// Selected file rows (range and picks, or just the cursor row when neither is active)
+    /// whose section is one of `sections`. Section headers inside a range select nothing.
+    pub fn selected_files(&self, sections: &[FileSection]) -> Vec<crate::git::read::FileEntry> {
+        let multi = self.has_multi_select();
+        self.detail_rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| if multi { self.in_detail_selection(*i) } else { *i == self.detail_list.sel })
+            .filter(|(_, r)| matches!(r, DetailRow::File(s, _) if sections.contains(s)))
+            .filter_map(|(_, r)| self.detail_row_entry(r).cloned())
+            .collect()
     }
 
     pub fn detail_row_path(&self, r: &DetailRow) -> Option<String> {

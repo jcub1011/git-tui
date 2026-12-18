@@ -8,11 +8,9 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit};
-use super::{DIM, fit};
+use super::{DIM, fit, spin_frame};
 use crate::app::App;
 use crate::git::read::RepoOpState;
-
-const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let bg = Style::default().bg(Color::Indexed(235));
@@ -50,7 +48,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 
     if !app.running.is_empty() {
-        let spin = SPIN[app.spinner % SPIN.len()];
+        let spin = spin_frame(app.spinner);
         let labels: Vec<&str> = app.running.values().map(|r| r.label.as_str()).collect();
         spans.push(Span::styled(format!("  {spin} {}", labels.join(", ")), Style::default().fg(Color::Yellow)));
     }

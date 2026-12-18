@@ -270,7 +270,7 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect, lv: &mut crate::app::modal
     let r = centered(area, area.width.saturating_sub(8).min(120), area.height.saturating_sub(6).min(30));
     f.render_widget(Clear, r);
     let status = match lv.done {
-        None => format!("{} running", ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][spinner % 8]),
+        None => format!("{} running", super::spin_frame(spinner)),
         Some(true) => "✓ done".into(),
         Some(false) => "✗ failed".into(),
     };
@@ -449,7 +449,7 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
     let status_y = by.saturating_sub(1);
     let list = Rect { x: inner.x, y: list_top, width: inner.width, height: status_y.saturating_sub(list_top + 1) };
     az.list.height = list.height as usize;
-    let spin = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"][spinner % 8];
+    let spin = super::spin_frame(spinner);
     if let Some(org) = &az.loading {
         let lines = vec![
             Line::from(Span::styled(
@@ -594,6 +594,8 @@ const HELP: &[(&str, &str)] = &[
     ("Enter / Space", "stage or unstage the file (or whole section on headers)"),
     ("s / u / S / U", "stage · unstage · stage all · unstage all"),
     ("d", "discard changes (confirms) · A toggles amend"),
+    ("Shift+↑/↓ / v / drag", "select a range of files; s · u · d · Enter act on the whole selection"),
+    ("Ctrl+click", "add or remove a single file from the selection"),
     ("", ""),
     ("", "DIFF"),
     ("j / k", "move · Shift+↑/↓ or v select lines · drag with the mouse"),

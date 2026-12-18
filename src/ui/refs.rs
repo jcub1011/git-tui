@@ -4,10 +4,12 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Hit, Pane};
 use super::repos::render_row;
-use super::{DIM, pane_block, sel_style};
+use super::{DIM, pane_block, sel_style, spin_frame};
 use crate::app::App;
 use crate::app::branch_tree::leaf_label;
 use crate::app::view::RefRow;
@@ -18,6 +20,18 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let mut inner = block.inner(area);
     f.render_widget(block, area);
     app.hits.add(area, Hit::Pane(Pane::Refs));
+    // A fetch/pull/push in flight: the ahead/behind counts below are about to change.
+    let syncing = app.view.as_ref().and_then(|v| app.syncing(&v.path));
+    let spin = spin_frame(app.spinner);
+    if let Some(kind) = syncing {
+        let label = format!(" {spin} {} ", kind.progress_label());
+        let w = label.width() as u16;
+        // Leave room for the corner and the " Branches " title.
+        if area.width >= w + 14 {
+            let r = Rect { x: area.x + area.width - 1 - w, y: area.y, width: w, height: 1 };
+            f.render_widget(Paragraph::new(Span::styled(label, Style::default().fg(Color::Yellow))), r);
+        }
+    }
     let Some(v) = &mut app.view else { return };
 
     // Filter line.
@@ -115,6 +129,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 }
                 if b.behind > 0 {
                     right.push(Span::styled(format!(" ↓{}", b.behind), Style::default().fg(Color::LightRed)));
+                }
+                if syncing.is_some() && b.upstream.is_some() && !b.upstream_gone {
+                    right.push(Span::styled(format!(" {spin}"), Style::default().fg(DIM)));
                 }
                 (
                     vec![

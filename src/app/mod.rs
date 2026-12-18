@@ -25,7 +25,7 @@ use ratatui::layout::Rect;
 use crate::config::Config;
 use crate::event::{AppEvent, JobMsg};
 use crate::git::cli::{self, OutLine};
-use crate::git::ops::{Op, OpKind};
+use crate::git::ops::{Op, OpKind, SyncKind};
 use crate::git::read::{self, DiffSource};
 use crate::ui::hit::{Hit, HitMap, Pane, Split};
 use crate::workspace::tree::{self, TreeRow};
@@ -42,6 +42,8 @@ pub struct RunningOp {
     pub label: String,
     pub repo: PathBuf,
     pub after: After,
+    /// Set for fetch/pull/push, whose results change the repo's ahead/behind counts.
+    pub sync: Option<SyncKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +51,8 @@ pub enum Drag {
     Split(Split),
     Column(crate::ui::hit::Column),
     DiffSelect,
+    /// Drag-selecting a range of files in the staging lists.
+    DetailSelect,
 }
 
 /// Rectangles from the last draw, used for splitter math.
@@ -220,6 +224,15 @@ impl App {
 
     pub fn repo_path(&self) -> Option<PathBuf> {
         self.view.as_ref().map(|v| v.path.clone())
+    }
+
+    /// The fetch/pull/push running against `repo`, if any (the earliest started wins).
+    pub fn syncing(&self, repo: &Path) -> Option<SyncKind> {
+        self.running
+            .iter()
+            .filter(|(_, r)| r.sync.is_some() && registry::same_path(&r.repo, repo))
+            .min_by_key(|(id, _)| **id)
+            .and_then(|(_, r)| r.sync)
     }
 
     // ---------------------------------------------------------------------------------------
@@ -637,7 +650,7 @@ impl App {
             self.modals.push(Modal::Log(LogView::new(op.label.clone(), Some(id))));
         }
         self.push_history(format!("── {} ({})", op.label, repo.display()));
-        self.running.insert(id, RunningOp { label: op.label.clone(), repo, after });
+        self.running.insert(id, RunningOp { label: op.label.clone(), repo, after, sync: op.sync });
         let tx = self.tx.clone();
         thread::spawn(move || {
             let mut output = String::new();
