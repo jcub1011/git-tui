@@ -38,14 +38,20 @@ pub struct Op {
     pub cmds: Vec<GitCmd>,
     pub kind: OpKind,
     pub sync: Option<SyncKind>,
+    /// Writes the index (takes `index.lock`): such ops run one at a time per repo.
+    pub index: bool,
 }
 
 impl Op {
     fn quick(label: impl Into<String>, cmds: Vec<GitCmd>) -> Self {
-        Self { label: label.into(), cmds, kind: OpKind::Quick, sync: None }
+        Self { label: label.into(), cmds, kind: OpKind::Quick, sync: None, index: false }
     }
     fn streaming(label: impl Into<String>, cmds: Vec<GitCmd>) -> Self {
-        Self { label: label.into(), cmds, kind: OpKind::Streaming, sync: None }
+        Self { label: label.into(), cmds, kind: OpKind::Streaming, sync: None, index: false }
+    }
+    fn writes_index(mut self) -> Self {
+        self.index = true;
+        self
     }
     fn syncs(mut self, kind: SyncKind) -> Self {
         self.sync = Some(kind);
@@ -238,11 +244,11 @@ pub fn reset(cwd: &Path, mode: &str, rev: &str) -> Op {
 // --- working tree -----------------------------------------------------------------------------
 
 pub fn stage(cwd: &Path, paths: &[String]) -> Op {
-    Op::quick("Stage", vec![g_paths(cwd, &["add", "-A"], paths)])
+    Op::quick("Stage", vec![g_paths(cwd, &["add", "-A"], paths)]).writes_index()
 }
 
 pub fn stage_all(cwd: &Path) -> Op {
-    Op::quick("Stage all", vec![g(cwd, &["add", "-A"])])
+    Op::quick("Stage all", vec![g(cwd, &["add", "-A"])]).writes_index()
 }
 
 pub fn unstage(cwd: &Path, paths: &[String], unborn: bool) -> Op {
@@ -251,12 +257,12 @@ pub fn unstage(cwd: &Path, paths: &[String], unborn: bool) -> Op {
     } else {
         g_paths(cwd, &["restore", "--staged"], paths)
     };
-    Op::quick("Unstage", vec![cmd])
+    Op::quick("Unstage", vec![cmd]).writes_index()
 }
 
 pub fn unstage_all(cwd: &Path, unborn: bool) -> Op {
     let cmd = if unborn { g(cwd, &["rm", "--cached", "-r", "-q", "."]) } else { g(cwd, &["reset", "-q"]) };
-    Op::quick("Unstage all", vec![cmd])
+    Op::quick("Unstage all", vec![cmd]).writes_index()
 }
 
 /// Discard working-tree changes. Tracked files are restored from the index; untracked files are
@@ -269,7 +275,7 @@ pub fn discard(cwd: &Path, tracked: &[String], untracked: &[String]) -> Op {
     if !untracked.is_empty() {
         cmds.push(g_paths(cwd, &["clean", "-f", "-q"], untracked));
     }
-    Op::quick("Discard changes", cmds)
+    Op::quick("Discard changes", cmds).writes_index()
 }
 
 /// Apply a partial patch. `cached` targets the index; `reverse` un-applies it.
@@ -292,7 +298,7 @@ pub fn apply_patch(cwd: &Path, patch: String, cached: bool, reverse: bool, inten
         (true, true) => "Unstage lines",
         _ => "Discard lines",
     };
-    Op::quick(label, cmds)
+    Op::quick(label, cmds).writes_index()
 }
 
 pub fn commit(cwd: &Path, message: &str, amend: bool) -> Op {
@@ -304,6 +310,7 @@ pub fn commit(cwd: &Path, message: &str, amend: bool) -> Op {
         if amend { "Amend commit" } else { "Commit" },
         vec![g(cwd, &args).with_stdin(message.as_bytes().to_vec())],
     )
+    .writes_index()
 }
 
 pub fn take_side(cwd: &Path, path: &str, ours: bool) -> Op {

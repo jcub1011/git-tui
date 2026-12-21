@@ -42,7 +42,9 @@ impl App {
 
     /// How long the event loop may sleep before something on screen needs to change.
     pub fn wake_after(&self) -> Duration {
-        let base = if self.running.is_empty() { Duration::from_millis(1000) } else { Duration::from_millis(120) };
+        // Animate spinners: running ops, and the file lists while they are still the cached ones.
+        let busy = !self.running.is_empty() || self.view.as_ref().is_some_and(|v| v.stale_status);
+        let base = if busy { Duration::from_millis(120) } else { Duration::from_millis(1000) };
         match self.hover {
             Some(h) if self.config.ui.tooltips && h.since.elapsed() < TOOLTIP_DELAY => {
                 base.min(TOOLTIP_DELAY - h.since.elapsed() + Duration::from_millis(10))

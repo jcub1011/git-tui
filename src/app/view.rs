@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use git2::Oid;
 
+use crate::cache::RepoSnapshot;
 use crate::git::graph::{GraphBuilder, GraphRow};
 use crate::git::read::{CommitDetail, CommitRow, DiffSource, FileDiff, RefsData, StatusData};
 use crate::ui::text::{TextArea, TextInput};
@@ -95,6 +96,18 @@ pub enum RefRow {
     Stash(usize),
     Worktree(usize),
     Submodule(usize),
+}
+
+/// A stage or unstage that has been asked for but is not yet reflected in `status_base`.
+/// Its files are shown already moved (see [`RepoView::recompute_status`]).
+#[derive(Debug, Clone)]
+pub struct PendingIndex {
+    pub op_id: u64,
+    pub stage: bool,
+    pub paths: Vec<String>,
+    /// Set once git has finished: the first refresh with this sequence number (or later)
+    /// has read the result, so the entry can go.
+    pub settle_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -239,8 +252,14 @@ pub struct RepoView {
     pub epoch: u64,
     pub refs: Option<RefsData>,
     pub refs_error: Option<String>,
+    pub status_error: Option<String>,
+    /// What the file lists show: `status_base` with `pending_index` applied on top.
     pub status: StatusData,
+    /// The status as last read from disk.
+    pub status_base: StatusData,
     pub status_loaded: bool,
+    /// Stages and unstages still in flight (or queued), oldest first.
+    pub pending_index: Vec<PendingIndex>,
 
     // History graph
     pub commits: Vec<CommitRow>,
@@ -288,8 +307,25 @@ pub struct RepoView {
     pub diff_maximized: bool,
     pub ignore_ws: bool,
 
-    pub refresh_in_flight: bool,
+    /// Refresh reads (refs, status) still running; a new refresh waits for both.
+    pub refresh_jobs: u8,
     pub refresh_pending: bool,
+    /// Counts refreshes started, so a result can tell whether it saw a finished op.
+    pub refresh_seq: u64,
+
+    // Cache
+    /// History was started together with the first refresh; that refresh's refs must not
+    /// restart it.
+    pub log_started_for_open: bool,
+    /// The file lists came from the disk cache and git has not confirmed them yet. Nothing
+    /// may stage, discard, or commit from them until it has.
+    pub stale_status: bool,
+    /// Which reads have landed since the repo was opened; once all have, the view is saved
+    /// to the cache.
+    pub refs_fresh: bool,
+    pub status_fresh: bool,
+    pub log_fresh: bool,
+    pub snapshot_saved: bool,
 }
 
 impl RepoView {
@@ -299,8 +335,11 @@ impl RepoView {
             epoch,
             refs: None,
             refs_error: None,
+            status_error: None,
             status: StatusData::default(),
+            status_base: StatusData::default(),
             status_loaded: false,
+            pending_index: Vec::new(),
             commits: Vec::new(),
             graph_rows: Vec::new(),
             builder: GraphBuilder::new(),
@@ -332,9 +371,61 @@ impl RepoView {
             diff_gen: 0,
             diff_maximized: false,
             ignore_ws: false,
-            refresh_in_flight: false,
+            refresh_jobs: 0,
             refresh_pending: false,
+            refresh_seq: 0,
+            log_started_for_open: false,
+            stale_status: false,
+            refs_fresh: false,
+            status_fresh: false,
+            log_fresh: false,
+            snapshot_saved: false,
         }
+    }
+
+    /// Show what the cache last saw of this repo until fresh reads replace it. The history
+    /// is not paged from the cache: the live stream started at open replaces it.
+    pub fn hydrate(&mut self, snap: RepoSnapshot) {
+        self.refs = Some(snap.refs);
+        self.status_base = snap.status;
+        self.status_loaded = true;
+        self.stale_status = true;
+        self.recompute_status_only();
+        for c in snap.commits {
+            let row = self.builder.push(c.oid, &c.parents);
+            self.max_lanes = self.max_lanes.max(row.cells.len() / 2);
+            self.graph_rows.push(row);
+            self.commits.push(c);
+        }
+        self.log_more = false;
+        self.refs_signature = self.compute_refs_signature();
+        self.rebuild_ref_rows();
+        self.rebuild_labels();
+        if let Some(oid) = snap.selected
+            && let Some(i) = self.commits.iter().position(|c| c.oid == oid)
+        {
+            self.graph.sel = i + usize::from(self.has_wip_row());
+            self.graph.offset = self.graph.sel;
+            self.pending_select = Some(oid);
+        }
+        self.rebuild_detail_rows();
+    }
+
+    /// What to save to the cache, once refs and status have been read.
+    pub fn snapshot(&self, max_commits: usize) -> Option<RepoSnapshot> {
+        Some(RepoSnapshot {
+            version: crate::cache::VERSION,
+            path: self.path.clone(),
+            refs: self.refs.clone()?,
+            status: if self.status_loaded { self.status_base.clone() } else { return None },
+            commits: self.commits.iter().take(max_commits).cloned().collect(),
+            selected: self.selected_commit().map(|c| c.oid),
+        })
+    }
+
+    /// Every read started at open has landed.
+    pub fn is_fresh(&self) -> bool {
+        self.refs_fresh && self.status_fresh && self.log_fresh
     }
 
     pub fn name(&self) -> String {
@@ -357,6 +448,29 @@ impl RepoView {
 
     pub fn selected_commit(&self) -> Option<&CommitRow> {
         self.graph_commit_index(self.graph.sel).and_then(|i| self.commits.get(i))
+    }
+
+    /// Rebuild the displayed status from `status_base` and the pending stages/unstages, then
+    /// the file rows (the cursor stays on the same file).
+    pub fn recompute_status(&mut self) {
+        self.recompute_status_only();
+        if matches!(self.detail, DetailMode::Wip) {
+            self.rebuild_detail_rows();
+        }
+    }
+
+    /// [`Self::recompute_status`] without rebuilding the rows.
+    pub fn recompute_status_only(&mut self) {
+        let mut s = self.status_base.clone();
+        for p in &self.pending_index {
+            apply_pending(&mut s, p);
+        }
+        self.status = s;
+    }
+
+    /// Whether `path` is moving between sections and git has not confirmed it yet.
+    pub fn is_pending(&self, path: &str) -> bool {
+        self.pending_index.iter().any(|p| p.paths.iter().any(|q| q == path))
     }
 
     pub fn is_unborn(&self) -> bool {
@@ -685,6 +799,43 @@ impl RepoView {
                 _ => None,
             },
             DetailRow::Header(..) => None,
+        }
+    }
+}
+
+/// Move the files of one pending stage/unstage between the sections of `s`, as git will.
+fn apply_pending(s: &mut StatusData, p: &PendingIndex) {
+    use crate::git::read::FileEntry;
+    let hit = |f: &FileEntry| p.paths.contains(&f.path);
+    let insert = |list: &mut Vec<FileEntry>, f: FileEntry| {
+        if !list.iter().any(|g| g.path == f.path) {
+            let at = list.partition_point(|g| g.path < f.path);
+            list.insert(at, f);
+        }
+    };
+    if p.stage {
+        let mut moved: Vec<FileEntry> = s.unstaged.extract_if(.., |f| hit(f)).collect();
+        moved.extend(s.conflicted.extract_if(.., |f| hit(f)));
+        for mut f in moved {
+            f.kind = match f.kind {
+                '?' => 'A',
+                'U' => 'M',
+                k => k,
+            };
+            insert(&mut s.staged, f);
+        }
+    } else {
+        let moved: Vec<FileEntry> = s.staged.extract_if(.., |f| hit(f)).collect();
+        for f in moved {
+            match (f.kind, f.old_path) {
+                // An unstaged rename is a deletion plus a new, untracked file.
+                ('R', Some(old)) => {
+                    insert(&mut s.unstaged, FileEntry { path: old, old_path: None, kind: 'D' });
+                    insert(&mut s.unstaged, FileEntry { path: f.path, old_path: None, kind: '?' });
+                }
+                ('A', old_path) => insert(&mut s.unstaged, FileEntry { kind: '?', old_path, ..f }),
+                (kind, old_path) => insert(&mut s.unstaged, FileEntry { kind, old_path, ..f }),
+            }
         }
     }
 }

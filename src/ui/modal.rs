@@ -2,13 +2,13 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Hit, ModalHit};
-use super::{ACCENT, DIM, SEL_FOCUSED, button_style, fit};
+use super::{ACCENT, DIM, Emphasis, SEL_FOCUSED, SURFACE, action_style, fit};
 use crate::app::App;
 use crate::app::modal::{AzureFocus, AzurePicker, FieldKind, Modal};
 
@@ -37,13 +37,13 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 }
 
 fn frame_block(title: &str, danger: bool) -> Block<'static> {
-    let color = if danger { Color::LightRed } else { ACCENT };
+    let color = if danger { super::DEL } else { ACCENT };
     Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(color))
         .title(Span::styled(format!(" {title} "), Style::default().fg(color).add_modifier(Modifier::BOLD)))
-        .style(Style::default().bg(Color::Indexed(234)))
+        .style(Style::default().bg(SURFACE).fg(super::BODY))
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -67,13 +67,9 @@ fn buttons(f: &mut Frame, app: &mut App, r: Rect, y: u16, items: &[(String, Moda
 
 fn primary(danger: bool, enabled: bool) -> Style {
     if !enabled {
-        return Style::default().fg(DIM).bg(Color::Indexed(237));
+        return action_style(Emphasis::Disabled).bg(super::CHIP_BG);
     }
-    if danger {
-        Style::default().fg(Color::White).bg(Color::Red).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
-    }
+    if danger { action_style(Emphasis::Primary(super::DEL)) } else { action_style(Emphasis::Primary(ACCENT)) }
 }
 
 fn draw_menu(f: &mut Frame, app: &mut App, area: Rect, menu: &mut crate::app::modal::Menu) {
@@ -88,8 +84,8 @@ fn draw_menu(f: &mut Frame, app: &mut App, area: Rect, menu: &mut crate::app::mo
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(fit(&menu.title, w.saturating_sub(4) as usize), Style::default().fg(Color::Gray)))
-        .style(Style::default().bg(Color::Indexed(234)));
+        .title(Span::styled(fit(&menu.title, w.saturating_sub(4) as usize), Style::default().fg(super::MUTED)))
+        .style(Style::default().bg(SURFACE).fg(super::BODY));
     let inner = block.inner(r);
     f.render_widget(block, r);
     app.hits.add(r, Hit::Modal(ModalHit::Body));
@@ -102,7 +98,7 @@ fn draw_menu(f: &mut Frame, app: &mut App, area: Rect, menu: &mut crate::app::mo
             );
             continue;
         }
-        let mut st = if item.danger { Style::default().fg(Color::LightRed) } else { Style::default() };
+        let mut st = if item.danger { Style::default().fg(super::DEL) } else { Style::default() };
         if i == menu.sel {
             st = st.bg(SEL_FOCUSED).add_modifier(Modifier::BOLD);
         }
@@ -135,7 +131,7 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
         let label_style = if focused {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
-            Style::default().fg(Color::Gray)
+            Style::default().fg(super::MUTED)
         };
         match field.kind {
             FieldKind::Check => {
@@ -156,14 +152,14 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
                 });
                 let ir = Rect { x: inner.x + 1, y: y + 1, width: inner.width.saturating_sub(2), height: 1 };
                 let (text, cur) = field.input.view(ir.width.saturating_sub(1) as usize);
-                let bg = if focused { Color::Indexed(238) } else { Color::Indexed(236) };
+                let bg = if focused { super::CHIP_BG } else { super::SEL_UNFOCUSED };
                 f.render_widget(Paragraph::new(text).style(Style::default().bg(bg)), ir);
                 if focused && top {
                     f.set_cursor_position(Position { x: ir.x + cur as u16, y: ir.y });
                 }
                 app.hits.add(Rect { height: 2, ..lr }, Hit::Modal(ModalHit::Field(i)));
                 if let Some((br, label)) = browse {
-                    f.render_widget(Paragraph::new(Span::styled(label, button_style(false))), br);
+                    f.render_widget(Paragraph::new(Span::styled(label, action_style(Emphasis::Normal))), br);
                     app.hits.add(br, Hit::Modal(ModalHit::Browse(i)));
                 }
                 y += 3;
@@ -191,7 +187,7 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
             height: 2.min(bottom.saturating_sub(y + 1)),
         };
         f.render_widget(
-            Paragraph::new(Span::styled(err.clone(), Style::default().fg(Color::LightRed))).wrap(Wrap { trim: true }),
+            Paragraph::new(Span::styled(err.clone(), Style::default().fg(super::DEL))).wrap(Wrap { trim: true }),
             er,
         );
     }
@@ -203,7 +199,7 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
         by,
         &[
             (format!(" {} ", form.ok_label), ModalHit::Ok, primary(false, true)),
-            (" Cancel ".into(), ModalHit::Cancel, button_style(false)),
+            (" Cancel ".into(), ModalHit::Cancel, action_style(Emphasis::Normal)),
         ],
     );
 }
@@ -223,7 +219,7 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &mut crate::app::mo
         .iter()
         .map(|l| {
             let st = if l.starts_with('⚠') {
-                Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
+                Style::default().fg(super::MOD).add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
             };
@@ -246,7 +242,7 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &mut crate::app::mo
         };
         if ir.y < inner.y + inner.height.saturating_sub(1) {
             let (text, cur) = c.input.view(ir.width.saturating_sub(1) as usize);
-            f.render_widget(Paragraph::new(text).style(Style::default().bg(Color::Indexed(238))), ir);
+            f.render_widget(Paragraph::new(text).style(Style::default().bg(super::CHIP_BG)), ir);
             if top {
                 f.set_cursor_position(Position { x: ir.x + cur as u16, y: ir.y });
             }
@@ -261,7 +257,7 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &mut crate::app::mo
         by,
         &[
             (format!(" {} ", c.ok_label), ModalHit::Ok, primary(c.danger, ok)),
-            (" Cancel ".into(), ModalHit::Cancel, button_style(false)),
+            (" Cancel ".into(), ModalHit::Cancel, action_style(Emphasis::Normal)),
         ],
     );
 }
@@ -294,9 +290,9 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect, lv: &mut crate::app::modal
             let st = if l.starts_with("$ ") || l.starts_with("── ") {
                 Style::default().fg(ACCENT)
             } else if l.starts_with("! ") || l.starts_with("✗") || l.contains("error") || l.contains("fatal") {
-                Style::default().fg(Color::LightRed)
+                Style::default().fg(super::DEL)
             } else if l.starts_with('✓') {
-                Style::default().fg(Color::Green)
+                Style::default().fg(super::ADD)
             } else {
                 Style::default()
             };
@@ -313,7 +309,7 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect, lv: &mut crate::app::modal
         Paragraph::new(Span::styled(hint, Style::default().fg(DIM))),
         Rect { x: inner.x + 1, y: by, width: inner.width.saturating_sub(12), height: 1 },
     );
-    buttons(f, app, inner, by, &[(" Close ".into(), ModalHit::Ok, button_style(false))]);
+    buttons(f, app, inner, by, &[(" Close ".into(), ModalHit::Ok, action_style(Emphasis::Normal))]);
 }
 
 fn draw_import(f: &mut Frame, app: &mut App, area: Rect, imp: &mut crate::app::modal::Import) {
@@ -350,7 +346,7 @@ fn draw_import(f: &mut Frame, app: &mut App, area: Rect, imp: &mut crate::app::m
             } else if it.checked {
                 ("☑", Style::default())
             } else {
-                ("☐", Style::default().fg(Color::Gray))
+                ("☐", Style::default().fg(super::MUTED))
             };
             let suffix = if it.already { "  (already added)" } else { "" };
             let mut style = st;
@@ -374,8 +370,8 @@ fn draw_import(f: &mut Frame, app: &mut App, area: Rect, imp: &mut crate::app::m
         by,
         &[
             (format!(" Import {n} "), ModalHit::Ok, primary(false, n > 0 && !imp.loading)),
-            (" Toggle All ".into(), ModalHit::Extra, button_style(false)),
-            (" Cancel ".into(), ModalHit::Cancel, button_style(false)),
+            (" Toggle All ".into(), ModalHit::Extra, action_style(Emphasis::Normal)),
+            (" Cancel ".into(), ModalHit::Cancel, action_style(Emphasis::Normal)),
         ],
     );
 }
@@ -390,9 +386,9 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
     let x = inner.x + 1;
     let w = inner.width.saturating_sub(2);
     let label_style = |on: bool| {
-        if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Gray) }
+        if on { Style::default().fg(ACCENT).add_modifier(Modifier::BOLD) } else { Style::default().fg(super::MUTED) }
     };
-    let input_bg = |on: bool| Style::default().bg(if on { Color::Indexed(238) } else { Color::Indexed(236) });
+    let input_bg = |on: bool| Style::default().bg(if on { super::CHIP_BG } else { super::SEL_UNFOCUSED });
 
     // Row 0: organization input, then known organizations as chips.
     let y0 = inner.y;
@@ -416,7 +412,7 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
             break;
         }
         let current = az.loaded.as_deref().is_some_and(|l| l.eq_ignore_ascii_case(org));
-        let st = if current { Style::default().fg(Color::Black).bg(ACCENT) } else { button_style(false) };
+        let st = if current { Style::default().fg(super::SURFACE).bg(ACCENT) } else { action_style(Emphasis::Normal) };
         let cr = Rect { x: cx, y: y0, width: cw, height: 1 };
         f.render_widget(Paragraph::new(Span::styled(label, st)), cr);
         app.hits.add(cr, Hit::Modal(ModalHit::Chip(i)));
@@ -454,7 +450,7 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
         let lines = vec![
             Line::from(Span::styled(
                 format!(" {spin} Signing in and listing repositories in {org}…"),
-                Style::default().fg(Color::Yellow),
+                Style::default().fg(super::MOD),
             )),
             Line::from(Span::styled(
                 "   Uses AZURE_DEVOPS_EXT_PAT, then Git Credential Manager (it may show its sign-in window), then the Azure CLI.",
@@ -464,8 +460,7 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), list);
     } else if let Some(err) = &az.error {
         f.render_widget(
-            Paragraph::new(Span::styled(format!(" {err}"), Style::default().fg(Color::LightRed)))
-                .wrap(Wrap { trim: false }),
+            Paragraph::new(Span::styled(format!(" {err}"), Style::default().fg(super::DEL))).wrap(Wrap { trim: false }),
             list,
         );
     } else if az.loaded.is_none() {
@@ -506,7 +501,7 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
                     format!("{:<name_w$}", fit(&repo.name, name_w)),
                     if selected { base.add_modifier(Modifier::BOLD) } else { base },
                 ),
-                Span::styled(right, base.fg(if clones > 0 { Color::Green } else { DIM })),
+                Span::styled(right, base.fg(if clones > 0 { super::ADD } else { DIM })),
             ]);
             f.render_widget(Paragraph::new(line).style(base), row);
             app.hits.add(row, Hit::Modal(ModalHit::Item(ri)));
@@ -536,8 +531,8 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
         by,
         &[
             (" Clone… ".into(), ModalHit::Ok, primary(false, can_clone)),
-            (" Reload ".into(), ModalHit::Extra, button_style(false)),
-            (" Cancel ".into(), ModalHit::Cancel, button_style(false)),
+            (" Reload ".into(), ModalHit::Extra, action_style(Emphasis::Normal)),
+            (" Cancel ".into(), ModalHit::Cancel, action_style(Emphasis::Normal)),
         ],
     );
 }
@@ -631,7 +626,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect, offset: &mut usize) {
                 Line::from(Span::styled(format!(" {d}"), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)))
             } else {
                 Line::from(vec![
-                    Span::styled(format!("   {k:<22}"), Style::default().fg(Color::Yellow)),
+                    Span::styled(format!("   {k:<22}"), Style::default().fg(super::MOD)),
                     Span::raw(d.to_string()),
                 ])
             }

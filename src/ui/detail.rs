@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
@@ -10,7 +10,8 @@ use unicode_width::UnicodeWidthStr;
 use super::hit::{Button, Hit, Pane};
 use super::repos::render_row;
 use super::{
-    ACCENT, DIM, RANGE_BG, button_style, date_time, draw_spans, fit_left, kind_color, pane_block, rel_time, sel_style,
+    ACCENT, ADD, AUTHOR, BODY, CONFLICT, DEL_BG, Divider, Emphasis, FAINT, INK, MOD, MUTED, RANGE_BG, RULE, SHA, WHEN,
+    action_style, date_time, draw_spans, fit_left, kind_color, pane_frame, pane_title, rel_time, sel_style, spin_frame,
 };
 use crate::app::App;
 use crate::app::view::{DetailMode, DetailRow, FileSection};
@@ -20,9 +21,12 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = matches!(app.focus, Pane::Detail | Pane::Message);
     let wip = app.view.as_ref().is_some_and(|v| matches!(v.detail, DetailMode::Wip));
     let title = if wip { "Changes" } else { "Commit" };
-    let block = pane_block(title, focused);
-    let mut inner = block.inner(area);
-    f.render_widget(block, area);
+    let mut title = pane_title(title, focused);
+    // The file lists are the cached ones until git status confirms them.
+    if wip && app.view.as_ref().is_some_and(|v| v.stale_status) {
+        title.push(Span::styled(format!("  {} refreshing", spin_frame(app.spinner)), Style::default().fg(FAINT)));
+    }
+    let mut inner = pane_frame(f, area, &title, Divider::Left);
     app.hits.add(area, Hit::Pane(Pane::Detail));
 
     let state = app.repo_state();
@@ -31,22 +35,25 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     // In-progress merge/rebase banner.
     if state != RepoOpState::Clean && inner.height > 2 {
         let y = inner.y;
-        f.render_widget(Paragraph::new("").style(Style::default().bg(Color::Indexed(52))), Rect { height: 1, ..inner });
-        let mut parts: Vec<(String, Style, Option<Hit>)> = vec![(
-            format!(" ⚠ {} ", state.label()),
-            Style::default().fg(Color::White).bg(Color::Indexed(52)).add_modifier(Modifier::BOLD),
-            None,
-        )];
+        let banner = Style::default().bg(DEL_BG);
+        f.render_widget(Paragraph::new("").style(banner), Rect { height: 1, ..inner });
+        let mut parts: Vec<(String, Style, Option<Hit>)> =
+            vec![(format!(" ⚠ {} ", state.label()), banner.fg(CONFLICT).add_modifier(Modifier::BOLD), None)];
         if state.command().is_some() {
-            parts.push((" Continue ".into(), button_style(false), Some(Hit::Button(Button::SeqContinue))));
-            parts.push((" ".into(), Style::default().bg(Color::Indexed(52)), None));
+            // Continue is what you came here to do; Abort throws the operation away.
+            parts.push((
+                " Continue ".into(),
+                action_style(Emphasis::Primary(ADD)),
+                Some(Hit::Button(Button::SeqContinue)),
+            ));
+            parts.push((" ".into(), banner, None));
             if matches!(state, RepoOpState::Rebase | RepoOpState::CherryPick | RepoOpState::Revert) {
-                parts.push((" Skip ".into(), button_style(false), Some(Hit::Button(Button::SeqSkip))));
-                parts.push((" ".into(), Style::default().bg(Color::Indexed(52)), None));
+                parts.push((" Skip ".into(), action_style(Emphasis::Normal), Some(Hit::Button(Button::SeqSkip))));
+                parts.push((" ".into(), banner, None));
             }
             parts.push((
                 " Abort ".into(),
-                button_style(true).bg(Color::Indexed(238)),
+                action_style(Emphasis::Danger).bg(DEL_BG),
                 Some(Hit::Button(Button::SeqAbort)),
             ));
         }
@@ -58,7 +65,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     match &v.detail {
         DetailMode::Wip => draw_wip(app, f, inner),
         DetailMode::Loading(_) => {
-            f.render_widget(Paragraph::new(Span::styled("Loading…", Style::default().fg(DIM))), inner);
+            f.render_widget(Paragraph::new(Span::styled("Loading…", Style::default().fg(FAINT))), inner);
         }
         DetailMode::Commit(_) => draw_commit(app, f, inner),
     }
@@ -75,49 +82,50 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
     let Some(v) = &app.view else { return };
     let DetailMode::Commit(c) = &v.detail else { return };
     let w = area.width as usize;
-    let mut lines = vec![
-        Line::from(vec![
-            Span::styled(short(&c.oid), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::styled(
-                if c.parents.is_empty() {
-                    "  root commit".to_string()
-                } else {
-                    format!(
-                        "  parent{} {}",
-                        if c.parents.len() > 1 { "s" } else { "" },
-                        c.parents.iter().map(short).collect::<Vec<_>>().join(" ")
-                    )
-                },
-                Style::default().fg(DIM),
-            ),
-        ]),
-        Line::from(vec![
-            Span::styled(c.author.clone(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            Span::styled(format!(" <{}>", c.author_email), Style::default().fg(DIM)),
-        ]),
-        Line::from(Span::styled(
-            format!("{} · {}", date_time(c.author_time), rel_time(c.author_time)),
-            Style::default().fg(DIM),
-        )),
-    ];
-    if c.committer != c.author {
-        lines.push(Line::from(Span::styled(
-            format!("committed by {} · {}", c.committer, rel_time(c.commit_time)),
-            Style::default().fg(DIM),
-        )));
-    }
-    lines.push(Line::from(""));
+    // Read top-down by importance: what changed (subject, body), then who and when, then ids.
+    let mut lines = Vec::new();
     let mut msg_lines: Vec<&str> = c.message.trim_end().lines().collect();
     let max_msg = (area.height as usize / 3).max(3);
     let truncated = msg_lines.len() > max_msg;
     msg_lines.truncate(max_msg);
     for (i, l) in msg_lines.iter().enumerate() {
-        let st = if i == 0 { Style::default().add_modifier(Modifier::BOLD) } else { Style::default() };
+        let st = if i == 0 { Style::default().fg(INK).add_modifier(Modifier::BOLD) } else { Style::default().fg(BODY) };
         lines.push(Line::from(Span::styled(l.to_string(), st)));
     }
     if truncated {
-        lines.push(Line::from(Span::styled("…", Style::default().fg(DIM))));
+        lines.push(Line::from(Span::styled("…", Style::default().fg(FAINT))));
     }
+    lines.push(Line::from(""));
+    lines.push(Line::from(vec![
+        Span::styled(c.author.clone(), Style::default().fg(AUTHOR)),
+        Span::styled(format!("  {}", rel_time(c.author_time)), Style::default().fg(WHEN)),
+    ]));
+    lines.push(Line::from(vec![
+        Span::styled(format!("<{}>", c.author_email), Style::default().fg(FAINT)),
+        Span::styled(format!("  {}", date_time(c.author_time)), Style::default().fg(FAINT)),
+    ]));
+    if c.committer != c.author {
+        lines.push(Line::from(Span::styled(
+            format!("committed by {} · {}", c.committer, rel_time(c.commit_time)),
+            Style::default().fg(FAINT),
+        )));
+    }
+    lines.push(Line::from(vec![
+        Span::styled(short(&c.oid), Style::default().fg(SHA)),
+        Span::styled(
+            if c.parents.is_empty() {
+                "  root commit".to_string()
+            } else {
+                format!(
+                    "  parent{} {}",
+                    if c.parents.len() > 1 { "s" } else { "" },
+                    c.parents.iter().map(short).collect::<Vec<_>>().join(" ")
+                )
+            },
+            Style::default().fg(FAINT),
+        ),
+    ]));
+    lines.push(Line::from(""));
     // Rough wrapped height for the header block.
     let header_h: u16 = lines
         .iter()
@@ -131,6 +139,7 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
 
 fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Detail;
+    let spin = super::spin_frame(app.spinner);
     let Some(v) = &mut app.view else { return };
     // In the staging view the last row is a bar of buttons acting on the selected files.
     let mut area = area;
@@ -174,34 +183,42 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
         match row {
             DetailRow::Header(sec, n) => {
                 // (label, button, danger), most important first.
-                let (title, color, mut btns): (_, _, Vec<(&str, Button, bool)>) = match sec {
-                    FileSection::Conflicted => ("Conflicts", Color::LightRed, vec![]),
+                let (title, color, mut btns): (_, _, Vec<(&str, Button, Emphasis)>) = match sec {
+                    FileSection::Conflicted => ("Conflicts", CONFLICT, vec![]),
                     FileSection::Unstaged => (
                         "Unstaged",
-                        Color::Yellow,
-                        vec![(" Stage All ", Button::StageAll, false), (" Discard All ", Button::DiscardAll, true)],
+                        MOD,
+                        vec![
+                            (" Stage All ", Button::StageAll, Emphasis::Quiet),
+                            (" Discard All ", Button::DiscardAll, Emphasis::Danger),
+                        ],
                     ),
-                    FileSection::Staged => ("Staged", Color::Green, vec![(" Unstage All ", Button::UnstageAll, false)]),
-                    FileSection::Commit => ("Changed Files", Color::Gray, vec![]),
+                    FileSection::Staged => {
+                        ("Staged", ADD, vec![(" Unstage All ", Button::UnstageAll, Emphasis::Quiet)])
+                    }
+                    FileSection::Commit => ("Changed Files", MUTED, vec![]),
                 };
+                // An empty section fades out; one with files wears its state color.
+                let color = if *n == 0 { FAINT } else { color };
                 if *n == 0 {
                     btns.clear();
                 }
                 let left = vec![
                     Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD)),
-                    Span::styled(format!(" ({n})"), Style::default().fg(DIM)),
+                    Span::styled(format!(" ({n})"), Style::default().fg(FAINT)),
                 ];
                 render_row(f, rect, base, left, vec![], w);
                 // Right-aligned, one column apart; the least important are dropped when narrow.
-                let width_of = |bs: &[(&str, Button, bool)]| bs.iter().map(|(l, ..)| l.width() as u16 + 1).sum::<u16>();
+                let width_of =
+                    |bs: &[(&str, Button, Emphasis)]| bs.iter().map(|(l, ..)| l.width() as u16 + 1).sum::<u16>();
                 while !btns.is_empty() && area.width < width_of(&btns) + 14 {
                     btns.pop();
                 }
                 let mut x = (area.x + area.width + 1).saturating_sub(width_of(&btns));
-                for (label, b, danger) in btns {
+                for (label, b, emphasis) in btns {
                     let bw = label.width() as u16;
                     let br = Rect { x, y: rect.y, width: bw, height: 1 };
-                    f.render_widget(Paragraph::new(Span::styled(label, button_style(danger))), br);
+                    f.render_widget(Paragraph::new(Span::styled(label, base.patch(action_style(emphasis)))), br);
                     buttons.push((br, Hit::Button(b)));
                     x += bw + 1;
                 }
@@ -213,20 +230,28 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
                     None => (String::new(), e.path.clone()),
                 };
                 let kind = if e.kind == '?' { 'A' } else { e.kind };
+                // A file git has not finished moving shows a spinner and a faded name.
+                let pending = v.is_pending(&e.path);
+                let (mark, mark_style, name_fg) = if pending {
+                    (spin.to_string(), Style::default().fg(MUTED), FAINT)
+                } else {
+                    (
+                        kind.to_string(),
+                        Style::default().fg(kind_color(e.kind)).add_modifier(Modifier::BOLD),
+                        if cursor || selected { INK } else { BODY },
+                    )
+                };
                 let mut left = vec![
                     lead,
-                    Span::styled(
-                        format!("{kind} "),
-                        Style::default().fg(kind_color(e.kind)).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(name),
+                    Span::styled(format!("{mark} "), mark_style),
+                    Span::styled(name, Style::default().fg(name_fg)),
                 ];
                 let room = w.saturating_sub(left.iter().map(|s| s.content.width()).sum::<usize>() + 1);
                 if !dir.is_empty() && room > 4 {
-                    left.push(Span::styled(format!(" {}", fit_left(&dir, room - 1)), Style::default().fg(DIM)));
+                    left.push(Span::styled(format!(" {}", fit_left(&dir, room - 1)), Style::default().fg(FAINT)));
                 }
                 if let Some(old) = &e.old_path {
-                    left.push(Span::styled(format!(" ← {old}"), Style::default().fg(DIM)));
+                    left.push(Span::styled(format!(" ← {old}"), Style::default().fg(FAINT)));
                 }
                 render_row(f, rect, base, left, vec![], w);
             }
@@ -259,7 +284,11 @@ fn draw_selection_bar(f: &mut Frame, hits: &mut crate::ui::hit::HitMap, v: &crat
     let long = long_w <= bar.width as usize;
     let mut parts: Vec<(String, Style, Option<Hit>)> = Vec::new();
     for (n, verb, b, danger) in counts {
-        let style = if n == 0 { button_style(false).fg(DIM) } else { button_style(danger) };
+        let style = action_style(match (n, danger) {
+            (0, _) => Emphasis::Disabled,
+            (_, true) => Emphasis::Danger,
+            _ => Emphasis::Normal,
+        });
         parts.push((label(verb, n, long), style, Some(Hit::Button(b))));
         parts.push((" ".into(), Style::default(), None));
     }
@@ -273,10 +302,10 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     let amend = v.amend;
     let block = Block::default()
         .borders(Borders::TOP)
-        .border_style(Style::default().fg(if focused { ACCENT } else { DIM }))
+        .border_style(Style::default().fg(if focused { ACCENT } else { RULE }))
         .title(Span::styled(
-            if amend { " Amend Message " } else { " Commit Message " },
-            Style::default().fg(if focused { ACCENT } else { Color::Gray }),
+            if amend { "Amend Message " } else { "Commit Message " },
+            if focused { super::title_style(true) } else { Style::default().fg(MUTED) },
         ));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -290,7 +319,7 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     ta.ensure_visible(text_area.height as usize);
     if ta.is_blank() && !focused {
         f.render_widget(
-            Paragraph::new(Span::styled("Click or press c to write a message…", Style::default().fg(DIM))),
+            Paragraph::new(Span::styled("Click or press c to write a message…", Style::default().fg(FAINT))),
             text_area,
         );
     } else {
@@ -305,9 +334,15 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
                 if i + ta.scroll == 0 && l.width() > 72 {
                     let cut: String = l.chars().take(72).collect();
                     let rest: String = l.chars().skip(72).collect();
-                    Line::from(vec![Span::raw(cut), Span::styled(rest, Style::default().fg(Color::Yellow))])
+                    Line::from(vec![
+                        Span::styled(cut, Style::default().fg(INK)),
+                        Span::styled(rest, Style::default().fg(MOD).add_modifier(Modifier::UNDERLINED)),
+                    ])
+                } else if i + ta.scroll == 0 {
+                    // The subject line is what the history shows; the body is secondary.
+                    Line::from(Span::styled(l.clone(), Style::default().fg(INK)))
                 } else {
-                    Line::from(l.clone())
+                    Line::from(Span::styled(l.clone(), Style::default().fg(BODY)))
                 }
             })
             .collect();
@@ -324,21 +359,17 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     let parts = vec![
         (
             commit_label,
-            if can {
-                Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD)
-            } else {
-                button_style(false).fg(DIM)
-            },
+            action_style(if can { Emphasis::Primary(ADD) } else { Emphasis::Disabled }),
             Some(Hit::Button(Button::Commit)),
         ),
         ("  ".into(), Style::default(), None),
         (
             format!(" {} Amend ", if amend { "☑" } else { "☐" }),
-            button_style(false),
+            action_style(if amend { Emphasis::Tinted(MOD) } else { Emphasis::Quiet }),
             Some(Hit::Button(Button::ToggleAmend)),
         ),
         ("  ".into(), Style::default(), None),
-        (if focused { "Ctrl+S commit · Esc done".into() } else { String::new() }, Style::default().fg(DIM), None),
+        (if focused { "Ctrl+S commit · Esc done".into() } else { String::new() }, Style::default().fg(FAINT), None),
     ];
     draw_spans(f, &mut app.hits, btn_row.x, btn_row.y, btn_row.x + btn_row.width, &parts);
 }

@@ -127,6 +127,8 @@ pub enum Action {
     ToggleAmend,
     StageSelected,
     UnstageSelected,
+    StageAll,
+    UnstageAll,
     DiscardSelected,
 
     Refresh,
@@ -286,6 +288,8 @@ impl App {
             Action::ToggleAmend => self.toggle_amend(),
             Action::StageSelected => self.stage_selected(true),
             Action::UnstageSelected => self.stage_selected(false),
+            Action::StageAll => self.stage_all(true),
+            Action::UnstageAll => self.stage_all(false),
             Action::DiscardSelected => self.discard_selected(),
 
             Action::Refresh => {
@@ -356,7 +360,20 @@ impl App {
 
     // ----- staging -----
 
+    /// Whether the file lists still come from the disk cache (and so must not drive a stage,
+    /// discard, or commit); says so when they do.
+    fn status_is_stale(&mut self) -> bool {
+        let stale = self.view.as_ref().is_some_and(|v| v.stale_status);
+        if stale {
+            self.toast_info("Still checking the working tree…");
+        }
+        stale
+    }
+
     pub fn stage_selected(&mut self, stage: bool) {
+        if self.status_is_stale() {
+            return;
+        }
         use super::view::{DetailRow, FileSection};
         let Some(v) = &self.view else { return };
         let Some(row) = v.detail_rows.get(v.detail_list.sel).cloned() else { return };
@@ -366,30 +383,49 @@ impl App {
             return self.stage_selected_files(stage);
         }
         let op = match (row.clone(), stage) {
-            (DetailRow::Header(FileSection::Unstaged, _), true) => Some(ops::stage_all(&path)),
-            (DetailRow::Header(FileSection::Staged, _), false) => Some(ops::unstage_all(&path, unborn)),
+            (DetailRow::Header(FileSection::Unstaged, _), true)
+            | (DetailRow::Header(FileSection::Staged, _), false) => {
+                return self.stage_all(stage);
+            }
             (DetailRow::File(FileSection::Unstaged | FileSection::Conflicted, i), true) => {
                 let list = if matches!(row, DetailRow::File(FileSection::Unstaged, _)) {
                     &v.status.unstaged
                 } else {
                     &v.status.conflicted
                 };
-                list.get(i).map(|f| ops::stage(&path, &paths_of(f)))
+                list.get(i).map(|f| (ops::stage(&path, &paths_of(f)), paths_of(f)))
             }
             (DetailRow::File(FileSection::Staged, i), false) => {
-                v.status.staged.get(i).map(|f| ops::unstage(&path, &paths_of(f), unborn))
+                v.status.staged.get(i).map(|f| (ops::unstage(&path, &paths_of(f), unborn), paths_of(f)))
             }
             _ => None,
         };
-        if let Some(op) = op {
-            self.run_op(op, path, After::Nothing);
+        if let Some((op, paths)) = op {
+            self.run_index_op(op, path, stage, paths);
         }
+    }
+
+    /// Stage every change, or unstage everything.
+    pub fn stage_all(&mut self, stage: bool) {
+        if self.status_is_stale() {
+            return;
+        }
+        let Some(v) = &self.view else { return };
+        let path = v.path.clone();
+        let s = &v.status;
+        let lists = if stage { vec![&s.unstaged, &s.conflicted] } else { vec![&s.staged] };
+        let paths: Vec<String> = lists.into_iter().flatten().flat_map(paths_of).collect();
+        let op = if stage { ops::stage_all(&path) } else { ops::unstage_all(&path, v.is_unborn()) };
+        self.run_index_op(op, path, stage, paths);
     }
 
     /// Stage (or unstage) just the selected files: the range and Ctrl+click picks, or the
     /// cursor's file. Unlike [`Self::stage_selected`], a cursor on a section header selects
     /// nothing, so this never means "all" (the header buttons rely on that).
     pub fn stage_selected_files(&mut self, stage: bool) {
+        if self.status_is_stale() {
+            return;
+        }
         use super::view::FileSection;
         let Some(v) = &self.view else { return };
         let files = if stage {
@@ -406,7 +442,7 @@ impl App {
         if let Some(v) = &mut self.view {
             v.clear_multi_select();
         }
-        self.run_op(op, path, After::Nothing);
+        self.run_index_op(op, path, stage, paths);
     }
 
     /// Discard the selection, or every unstaged change when the cursor is on the Unstaged header.
@@ -438,6 +474,9 @@ impl App {
 
     /// Ask before discarding the working-tree changes to `files` (deleting untracked ones).
     fn confirm_discard(&mut self, files: Vec<crate::git::read::FileEntry>) {
+        if self.status_is_stale() {
+            return;
+        }
         let Some(v) = &self.view else { return };
         let path = v.path.clone();
         if files.is_empty() {
@@ -460,6 +499,9 @@ impl App {
 
     /// Stage/unstage (or discard) the selected diff lines or hunk.
     fn diff_apply(&mut self, discard: bool) {
+        if self.status_is_stale() {
+            return;
+        }
         let Some(v) = &self.view else { return };
         let Some(d) = &v.diff else { return };
         if !d.is_stageable() {
@@ -503,6 +545,9 @@ impl App {
     }
 
     fn commit(&mut self) {
+        if self.status_is_stale() {
+            return;
+        }
         let Some(v) = &self.view else { return };
         let msg = v.message.text();
         if msg.trim().is_empty() {

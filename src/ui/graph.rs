@@ -8,7 +8,10 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Column, Hit, Pane};
-use super::{DIM, LANE_COLORS, fit, pane_block, rel_time, sel_style, title_buttons};
+use super::{
+    AUTHOR, BODY, Divider, Emphasis, FAINT, INK, LANE_COLORS, LOCAL, LOCAL_DIM, MOD, REMOTE, REMOTE_DIM, RULE, SHA,
+    STASH, TAG, WHEN, fit, pane_frame, pane_title, rel_time, sel_style, title_buttons,
+};
 use crate::app::App;
 use crate::app::view::RefLabel;
 use crate::config::HistoryColumns;
@@ -67,27 +70,52 @@ pub fn layout(width: usize, lanes: usize, cfg: &HistoryColumns) -> ColumnLayout 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Graph;
     let all = app.config.ui.all_branches;
-    let title = if all { "History" } else { "History · HEAD only" };
-    let block = pane_block(title, focused);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let title = "History";
+    let inner = pane_frame(f, area, &pane_title(title, focused), Divider::None);
     app.hits.add(area, Hit::Pane(Pane::Graph));
+    // Only the action that matters right now stands out: Pull when behind (pull before you
+    // push), else Push when ahead. Pop is live only when there is a stash to pop.
+    let (ahead, behind, stashes) = app
+        .view
+        .as_ref()
+        .and_then(|v| v.refs.as_ref())
+        .map(|r| {
+            let (a, b) = r.current_local().map(|b| (b.ahead, b.behind)).unwrap_or((0, 0));
+            (a, b, r.stashes.len())
+        })
+        .unwrap_or((0, 0, 0));
+    let pull = if behind > 0 {
+        (format!(" Pull ↓{behind} "), Emphasis::Primary(REMOTE))
+    } else {
+        (" Pull ".into(), Emphasis::Quiet)
+    };
+    let push = match (ahead > 0, behind > 0) {
+        (true, false) => (format!(" Push ↑{ahead} "), Emphasis::Primary(LOCAL)),
+        (true, true) => (format!(" Push ↑{ahead} "), Emphasis::Normal),
+        _ => (" Push ".into(), Emphasis::Quiet),
+    };
+    let pop = if stashes > 0 { Emphasis::Tinted(STASH) } else { Emphasis::Disabled };
     // Least important first: buttons are dropped from the front when the pane is narrow.
     title_buttons(
         f,
         &mut app.hits,
         area,
-        title.width(),
+        title.width() + 1,
         &[
-            (" Pop ".into(), Hit::Button(Button::Pop), false),
-            (" Stash ".into(), Hit::Button(Button::Stash), false),
-            (" Branch ".into(), Hit::Button(Button::NewBranch), false),
-            (" Fetch ".into(), Hit::Button(Button::Fetch), false),
-            (" Pull ".into(), Hit::Button(Button::Pull), false),
-            (" Push ".into(), Hit::Button(Button::Push), false),
-            ((if all { " All ▾ " } else { " HEAD ▾ " }).into(), Hit::Button(Button::ToggleAllBranches), false),
+            (" Pop ".into(), Hit::Button(Button::Pop), pop),
+            (" Stash ".into(), Hit::Button(Button::Stash), Emphasis::Quiet),
+            (" Branch ".into(), Hit::Button(Button::NewBranch), Emphasis::Quiet),
+            (" Fetch ".into(), Hit::Button(Button::Fetch), Emphasis::Quiet),
+            (pull.0, Hit::Button(Button::Pull), pull.1),
+            (push.0, Hit::Button(Button::Push), push.1),
+            (
+                (if all { " All branches ▾ " } else { " HEAD only ▾ " }).into(),
+                Hit::Button(Button::ToggleAllBranches),
+                Emphasis::Quiet,
+            ),
         ],
     );
+
     let Some(v) = &mut app.view else { return };
 
     // One row for the column header when there is room for it.
@@ -104,7 +132,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         } else {
             "No commits yet.".into()
         };
-        f.render_widget(Paragraph::new(Span::styled(msg, Style::default().fg(DIM))), inner);
+        f.render_widget(Paragraph::new(Span::styled(msg, Style::default().fg(FAINT))), inner);
         return;
     }
     v.graph.clamp(len);
@@ -143,11 +171,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                     g.push_str(if i == head_lane { "◌ " } else { "  " });
                 }
                 let g: String = format!("{g:<graph_w$}").chars().take(graph_w).collect();
-                spans.push(Span::styled(g, Style::default().fg(Color::Yellow)));
+                spans.push(Span::styled(g, Style::default().fg(MOD)));
                 spans.push(Span::raw(" "));
                 let n = v.status.total();
-                let label = fit(&format!("// WIP  {n} changed file{}", if n == 1 { "" } else { "s" }), msg_w);
-                spans.push(Span::styled(label, Style::default().fg(Color::Yellow).add_modifier(Modifier::ITALIC)));
+                let label = fit(&format!("WIP · {n} changed file{}", if n == 1 { "" } else { "s" }), msg_w);
+                spans.push(Span::styled(label, Style::default().fg(MOD).add_modifier(Modifier::ITALIC)));
             }
             None => continue,
             Some(ci) => {
@@ -169,7 +197,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 }
                 if gr.cells.len() > graph_w {
                     spans.pop();
-                    spans.push(Span::styled("›", Style::default().fg(DIM)));
+                    spans.push(Span::styled("›", Style::default().fg(FAINT)));
                 }
                 spans.push(Span::raw(" ".repeat(graph_w.saturating_sub(cells))));
 
@@ -182,7 +210,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                         let (text, style) = label_style(l);
                         let t = format!("{text} ");
                         if tw + t.width() > text_budget.saturating_sub(10) {
-                            spans.push(Span::styled("… ", Style::default().fg(DIM)));
+                            spans.push(Span::styled("… ", Style::default().fg(FAINT)));
                             tw += 2;
                             break;
                         }
@@ -193,14 +221,19 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 }
                 let summary = fit(&c.summary, text_budget.saturating_sub(tw));
                 tw += summary.width();
-                spans.push(Span::raw(summary));
+                let summary_style = if selected {
+                    Style::default().fg(INK).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(BODY)
+                };
+                spans.push(Span::styled(summary, summary_style));
                 spans.push(Span::raw(" ".repeat(text_budget.saturating_sub(tw))));
                 for &(col, a, b) in &cols.cols[2..] {
                     let w = b - a;
                     let (text, style) = match col {
-                        Column::Sha => (format!("{:<w$}", fit(&short(&c.oid), w)), Style::default().fg(DIM)),
-                        Column::Author => (format!("{:<w$}", fit(&c.author, w)), Style::default().fg(Color::Gray)),
-                        _ => (format!("{:>w$}", fit(&rel_time(c.time), w)), Style::default().fg(DIM)),
+                        Column::Sha => (format!("{:<w$}", fit(&short(&c.oid), w)), Style::default().fg(SHA)),
+                        Column::Author => (format!("{:<w$}", fit(&c.author, w)), Style::default().fg(AUTHOR)),
+                        _ => (format!("{:>w$}", fit(&rel_time(c.time), w)), Style::default().fg(WHEN)),
                     };
                     spans.push(Span::raw(" "));
                     spans.push(Span::styled(text, style));
@@ -218,17 +251,14 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             width: 12.min(inner.width),
             height: 1,
         };
-        f.render_widget(
-            Paragraph::new(Span::styled(" loading… ", Style::default().fg(Color::Black).bg(Color::Yellow))),
-            r,
-        );
+        f.render_widget(Paragraph::new(Span::styled(" loading… ", Style::default().fg(FAINT))), r);
     }
 }
 
 /// Column titles, with a draggable divider at each resizable edge.
 fn draw_header(f: &mut Frame, hits: &mut super::hit::HitMap, inner: Rect, cols: &ColumnLayout) {
     let y = inner.y;
-    let style = Style::default().fg(Color::Gray).bg(Color::Indexed(236)).add_modifier(Modifier::BOLD);
+    let style = Style::default().fg(FAINT);
     f.render_widget(Paragraph::new("").style(style), Rect { height: 1, ..inner });
     for &(c, a, b) in &cols.cols {
         let r = Rect { x: inner.x + a as u16, y, width: (b - a) as u16, height: 1 };
@@ -247,7 +277,7 @@ fn draw_header(f: &mut Frame, hits: &mut super::hit::HitMap, inner: Rect, cols: 
             other => other,
         };
         let r = Rect { x, y, width: 1, height: 1 };
-        f.render_widget(Paragraph::new(Span::styled("│", style.fg(DIM))), r);
+        f.render_widget(Paragraph::new(Span::styled("│", style.fg(RULE))), r);
         hits.add(r, Hit::ColumnDivider(handle));
     }
 }
@@ -255,11 +285,11 @@ fn draw_header(f: &mut Frame, hits: &mut super::hit::HitMap, inner: Rect, cols: 
 fn label_style(l: &RefLabel) -> (String, Style) {
     match l {
         RefLabel::Head(n) => {
-            (format!("[{n}]"), Style::default().fg(Color::Black).bg(Color::Green).add_modifier(Modifier::BOLD))
+            (format!("[{n}]"), Style::default().fg(super::rgb(0x10131A)).bg(LOCAL).add_modifier(Modifier::BOLD))
         }
-        RefLabel::Local(n) => (format!("[{n}]"), Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)),
-        RefLabel::Remote(n) => (format!("[{n}]"), Style::default().fg(Color::LightBlue)),
-        RefLabel::Tag(n) => (format!("<{n}>"), Style::default().fg(Color::Yellow)),
+        RefLabel::Local(n) => (format!("[{n}]"), Style::default().fg(LOCAL_DIM)),
+        RefLabel::Remote(n) => (format!("[{n}]"), Style::default().fg(REMOTE_DIM)),
+        RefLabel::Tag(n) => (format!("<{n}>"), Style::default().fg(TAG)),
     }
 }
 

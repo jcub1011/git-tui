@@ -24,13 +24,16 @@ pub fn normalize_path(p: &Path) -> PathBuf {
     }
 }
 
+/// The form of `p` that path comparisons use: forward slashes, no trailing slash, and
+/// lowercase on Windows. Two paths are the same repo exactly when their keys are equal.
+pub fn path_key(p: &Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = s.trim_end_matches('/').to_string();
+    if cfg!(windows) { s.to_lowercase() } else { s }
+}
+
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| {
-        let s = p.to_string_lossy().replace('\\', "/");
-        let s = s.trim_end_matches('/').to_string();
-        if cfg!(windows) { s.to_lowercase() } else { s }
-    };
-    norm(a) == norm(b)
+    path_key(a) == path_key(b)
 }
 
 pub fn contains(cfg: &Config, path: &Path) -> bool {

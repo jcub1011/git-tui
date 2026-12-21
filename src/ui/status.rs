@@ -2,55 +2,52 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit};
-use super::{DIM, fit, spin_frame};
+use super::{ADD, BODY, CONFLICT, DEL, FAINT, LOCAL, MOD, MUTED, REMOTE_DIM, REPO, SURFACE, fit, spin_frame};
 use crate::app::App;
 use crate::git::read::RepoOpState;
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
-    let bg = Style::default().bg(Color::Indexed(235));
+    let bg = Style::default().bg(SURFACE);
     let mut spans: Vec<Span> = Vec::new();
     if let Some(v) = &app.view {
         spans.push(Span::styled(
             format!(" {} ", app.display_name_of(&v.path)),
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+            Style::default().fg(REPO).add_modifier(Modifier::BOLD),
         ));
         if let Some(refs) = &v.refs {
-            spans.push(Span::styled(format!(" ⎇ {}", refs.head.label()), Style::default().fg(Color::Green)));
+            spans.push(Span::styled(format!(" ⎇ {}", refs.head.label()), Style::default().fg(LOCAL)));
             if let Some(b) = refs.current_local() {
                 if b.ahead > 0 {
-                    spans.push(Span::styled(format!(" ↑{}", b.ahead), Style::default().fg(Color::Green)));
+                    spans.push(Span::styled(format!(" ↑{}", b.ahead), Style::default().fg(ADD)));
                 }
                 if b.behind > 0 {
-                    spans.push(Span::styled(format!(" ↓{}", b.behind), Style::default().fg(Color::LightRed)));
+                    spans.push(Span::styled(format!(" ↓{}", b.behind), Style::default().fg(DEL)));
                 }
                 if let Some(up) = &b.upstream {
-                    spans.push(Span::styled(format!(" → {up}"), Style::default().fg(DIM)));
+                    spans.push(Span::styled(format!(" → {up}"), Style::default().fg(REMOTE_DIM)));
                 }
             }
             if refs.state != RepoOpState::Clean {
                 spans.push(Span::styled(
                     format!("  {} ", refs.state.label()),
-                    Style::default().fg(Color::White).bg(Color::Red),
+                    Style::default().fg(CONFLICT).add_modifier(Modifier::BOLD),
                 ));
             }
         }
     } else {
-        spans.push(Span::styled(
-            " git-tui ",
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
-        ));
+        spans.push(Span::styled(" git-tui ", Style::default().fg(MUTED).add_modifier(Modifier::BOLD)));
     }
 
     if !app.running.is_empty() {
         let spin = spin_frame(app.spinner);
         let labels: Vec<&str> = app.running.values().map(|r| r.label.as_str()).collect();
-        spans.push(Span::styled(format!("  {spin} {}", labels.join(", ")), Style::default().fg(Color::Yellow)));
+        spans.push(Span::styled(format!("  {spin} {}", labels.join(", ")), Style::default().fg(MOD)));
     }
 
     // Right side: pane toggles (so hidden panes can be restored with the mouse) and help.
@@ -64,11 +61,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
     let avail = (area.width as usize).saturating_sub(left_w + right_w + 2);
     if let Some((msg, err, _)) = &app.toast {
-        let style = if *err {
-            Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
+        let style =
+            if *err { Style::default().fg(CONFLICT).add_modifier(Modifier::BOLD) } else { Style::default().fg(BODY) };
         spans.push(Span::styled(format!("  {}", fit(msg, avail.saturating_sub(2))), style));
     }
     let used: usize = spans.iter().map(|s| s.content.width()).sum();
@@ -79,11 +73,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         let mut x = area.x + area.width - right_w as u16;
         for (label, on, b) in toggles {
             let w = label.width() as u16;
-            let st = if on {
-                Style::default().fg(Color::Black).bg(Color::Indexed(245))
-            } else {
-                Style::default().fg(DIM).bg(Color::Indexed(237))
-            };
+            let st = if on { Style::default().fg(MUTED) } else { Style::default().fg(FAINT) };
             let r = Rect { x, y: area.y, width: w, height: 1 };
             f.render_widget(Paragraph::new(Span::styled(label, st)), r);
             app.hits.add(r, Hit::Button(b));
@@ -97,6 +87,6 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         width: help.width() as u16,
         height: 1,
     };
-    f.render_widget(Paragraph::new(Span::styled(help, Style::default().fg(Color::Black).bg(Color::Gray))), hr);
+    f.render_widget(Paragraph::new(Span::styled(help, Style::default().fg(MUTED))), hr);
     app.hits.add(hr, Hit::Button(Button::Help));
 }

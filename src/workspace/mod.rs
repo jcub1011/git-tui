@@ -23,9 +23,29 @@ pub struct RepoEntry {
 }
 
 impl RepoEntry {
-    /// Read the cheap identity info (remote URL) synchronously.
-    pub fn from_config(r: &crate::config::RepoConfig) -> Self {
-        Self { alias: r.alias.clone(), ..Self::load(r.path.clone()) }
+    /// An entry for a registered repo. With a cache entry its remote and badge come from the
+    /// cache (the summary sweep corrects them); without one the remote is read synchronously
+    /// so the tree is grouped from the first frame.
+    pub fn from_config(r: &crate::config::RepoConfig, cached: Option<&crate::cache::IndexEntry>) -> Self {
+        match cached {
+            Some(c) => Self {
+                path: r.path.clone(),
+                alias: r.alias.clone(),
+                remote: c.remote.clone(),
+                missing: !r.path.exists(),
+                summary: c.summary.clone(),
+                error: None,
+            },
+            None => Self { alias: r.alias.clone(), ..Self::load(r.path.clone()) },
+        }
+    }
+
+    /// Set the remote from its URL. Returns whether it changed (the tree must be rebuilt).
+    pub fn set_remote_url(&mut self, url: Option<&str>) -> bool {
+        let remote = url.and_then(url::normalize);
+        let changed = remote != self.remote;
+        self.remote = remote;
+        changed
     }
 
     pub fn load(path: PathBuf) -> Self {

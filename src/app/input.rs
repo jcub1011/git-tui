@@ -472,8 +472,6 @@ impl App {
             return;
         }
         let sel = v.detail_list.sel;
-        let unborn = v.is_unborn();
-        let p = v.path.clone();
         if Self::is_menu_key(&k) {
             let (x, y) = self.menu_pos_for(Hit::DetailRow(sel));
             return self.detail_menu(sel, x, y);
@@ -482,8 +480,8 @@ impl App {
             KeyCode::Enter | KeyCode::Char(' ') => self.detail_activate(sel),
             KeyCode::Char('s') => self.stage_selected(true),
             KeyCode::Char('u') => self.stage_selected(false),
-            KeyCode::Char('S') => self.dispatch(Action::run(ops::stage_all(&p), &p)),
-            KeyCode::Char('U') => self.dispatch(Action::run(ops::unstage_all(&p, unborn), &p)),
+            KeyCode::Char('S') => self.stage_all(true),
+            KeyCode::Char('U') => self.stage_all(false),
             KeyCode::Char('d') => self.discard_selected(),
             KeyCode::Char('A') => self.dispatch(Action::ToggleAmend),
             KeyCode::Char('v') => {
@@ -1038,21 +1036,12 @@ impl App {
                     _ => self.toast_err("There are no stashes"),
                 }
             }
-            Button::StageAll => {
-                if let Some(p) = path {
-                    self.dispatch(Action::run(ops::stage_all(&p), &p));
-                }
-            }
+            Button::StageAll => self.stage_all(true),
             Button::StageSelected => self.stage_selected_files(true),
             Button::UnstageSelected => self.stage_selected_files(false),
             Button::DiscardSelected => self.discard_selected_files(),
             Button::DiscardAll => self.discard_all(),
-            Button::UnstageAll => {
-                if let Some(p) = path {
-                    let unborn = self.view.as_ref().is_some_and(|v| v.is_unborn());
-                    self.dispatch(Action::run(ops::unstage_all(&p, unborn), &p));
-                }
-            }
+            Button::UnstageAll => self.stage_all(false),
             Button::Commit => self.dispatch(Action::Commit),
             Button::ToggleAmend => self.dispatch(Action::ToggleAmend),
             Button::SeqContinue => self.sequencer_action("continue"),

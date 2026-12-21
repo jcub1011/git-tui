@@ -1,7 +1,7 @@
 //! Normalizes remote URLs so every clone of the same repository lands in the same group,
 //! whatever protocol or URL style it was cloned with.
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct RemoteKey {
     /// Lowercased `host/org/.../repo`; the grouping key.
     pub key: String,

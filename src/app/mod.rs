@@ -22,6 +22,7 @@ use notify_debouncer_mini::{
 };
 use ratatui::layout::Rect;
 
+use crate::cache;
 use crate::config::Config;
 use crate::event::{AppEvent, JobMsg};
 use crate::git::cli::{self, OutLine};
@@ -44,6 +45,17 @@ pub struct RunningOp {
     pub after: After,
     /// Set for fetch/pull/push, whose results change the repo's ahead/behind counts.
     pub sync: Option<SyncKind>,
+    /// Writes the index; other index-writing ops on the same repo wait for it.
+    pub index: bool,
+}
+
+/// An op waiting for an index-writing op on the same repo to finish.
+struct QueuedOp {
+    id: u64,
+    op: Op,
+    repo: PathBuf,
+    after: After,
+    show_log: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +104,7 @@ pub struct App {
 
     pub running: HashMap<u64, RunningOp>,
     next_op: u64,
+    queued: VecDeque<QueuedOp>,
     pub history: VecDeque<String>,
     pub toast: Option<(String, bool, Instant)>,
     pub last_summary_sweep: Instant,
@@ -103,15 +116,21 @@ pub struct App {
     pub hover: Option<tooltip::Hover>,
     /// Azure DevOps repository lists fetched this session, by lowercase organization.
     pub azure_cache: HashMap<String, crate::azure::RepoList>,
+    /// Where repo snapshots are read from; `None` turns the disk cache off.
+    pub cache_dir: Option<PathBuf>,
+    cache: Option<cache::Writer>,
 }
 
 impl App {
-    pub fn new(config_path: PathBuf, tx: Sender<AppEvent>) -> Self {
+    pub fn new(config_path: PathBuf, cache_dir: Option<PathBuf>, tx: Sender<AppEvent>) -> Self {
         let (config, load_err) = match Config::load(&config_path) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(format!("{e:#}"))),
         };
-        let entries = config.repos.iter().map(RepoEntry::from_config).collect();
+        let index = cache_dir.as_deref().map(cache::load_index).unwrap_or_default();
+        let entries =
+            config.repos.iter().map(|r| RepoEntry::from_config(r, index.get(&registry::path_key(&r.path)))).collect();
+        let writer = cache_dir.clone().map(cache::Writer::start);
         let collapsed_groups = config.ui.collapsed_groups.iter().cloned().collect();
         let mut app = Self {
             config,
@@ -132,6 +151,7 @@ impl App {
             last_click: None,
             running: HashMap::new(),
             next_op: 0,
+            queued: VecDeque::new(),
             history: VecDeque::new(),
             toast: None,
             last_summary_sweep: Instant::now(),
@@ -140,13 +160,15 @@ impl App {
             picker_open: false,
             hover: None,
             azure_cache: HashMap::new(),
+            cache_dir,
+            cache: writer,
         };
         app.rebuild_tree();
         if let Some(e) = load_err {
             app.toast_err(e);
         }
-        app.refresh_all_summaries();
-        // Reopen the last repo if it is still registered.
+        // Reopen the last repo if it is still registered. It goes first so the summary sweep
+        // below can skip it (its view keeps its badge up to date).
         if let Some(last) = app.config.ui.last_repo.clone()
             && (app.entries.iter().any(|e| registry::same_path(&e.path, &last) && !e.missing) || last.exists())
         {
@@ -155,6 +177,7 @@ impl App {
                 app.tree_list.sel = i;
             }
         }
+        app.refresh_all_summaries();
         if app.entries.is_empty() {
             app.toast_info(
                 "No repos yet: c clones, C browses Azure DevOps, a / Ctrl+O adds an existing clone (? for help)",
@@ -273,24 +296,100 @@ impl App {
 
     pub fn refresh_summary(&self, path: PathBuf) {
         self.spawn(move || {
-            let result = read::summarize(&path).map_err(|e| format!("{e:#}"));
+            let result = read::summarize_with_remote(&path).map_err(|e| format!("{e:#}"));
             JobMsg::Summary { path, result }
         });
     }
 
     pub fn refresh_all_summaries(&mut self) {
         self.last_summary_sweep = Instant::now();
-        let paths: Vec<PathBuf> = self.entries.iter().filter(|e| !e.missing).map(|e| e.path.clone()).collect();
+        // The open repo's badge comes from its own refreshes; scanning it again is wasted work.
+        let open = self.repo_path();
+        let paths: Vec<PathBuf> = self
+            .entries
+            .iter()
+            .filter(|e| !e.missing && !open.as_deref().is_some_and(|o| registry::same_path(o, &e.path)))
+            .map(|e| e.path.clone())
+            .collect();
         let tx = self.tx.clone();
         // One sequential worker keeps the machine quiet even with many clones.
         thread::spawn(move || {
             for path in paths {
-                let result = read::summarize(&path).map_err(|e| format!("{e:#}"));
+                let result = read::summarize_with_remote(&path).map_err(|e| format!("{e:#}"));
                 if tx.send(AppEvent::Job(JobMsg::Summary { path, result })).is_err() {
-                    break;
+                    return;
                 }
             }
+            let _ = tx.send(AppEvent::Job(JobMsg::SummarySweepDone));
         });
+    }
+
+    /// Set the open repo's badge from what its view has read, instead of scanning it again.
+    fn update_open_summary(&mut self) {
+        let Some(v) = &self.view else { return };
+        let (Some(refs), true) = (&v.refs, v.status_loaded) else { return };
+        let summary = read::RepoSummary::from_parts(refs, &v.status_base);
+        if let Some(i) = self.entry_index(&v.path) {
+            let e = &mut self.entries[i];
+            let rebuild = e.summary.as_ref().map(|s| s.worktrees.len()) != Some(summary.worktrees.len());
+            e.summary = Some(summary);
+            e.error = None;
+            e.missing = false;
+            if rebuild {
+                self.rebuild_tree();
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Disk cache
+    // ---------------------------------------------------------------------------------------
+
+    /// Queue a save of the open repo's snapshot.
+    fn save_view_snapshot(&mut self) {
+        let (Some(w), Some(v)) = (&self.cache, &mut self.view) else { return };
+        if let Some(snap) = v.snapshot(LOG_PAGE) {
+            v.snapshot_saved = true;
+            w.send(cache::Write::Snapshot(Box::new(snap)));
+        }
+    }
+
+    /// Save the open repo's snapshot the first time every read started at open has landed.
+    fn maybe_save_snapshot(&mut self) {
+        if self.view.as_ref().is_some_and(|v| v.is_fresh() && !v.snapshot_saved) {
+            self.save_view_snapshot();
+        }
+    }
+
+    /// Queue a save of every registered repo's remote and badge.
+    fn save_index(&self) {
+        let Some(w) = &self.cache else { return };
+        let index = self
+            .entries
+            .iter()
+            .map(|e| {
+                let entry = cache::IndexEntry { remote: e.remote.clone(), summary: e.summary.clone() };
+                (registry::path_key(&e.path), entry)
+            })
+            .collect();
+        w.send(cache::Write::Index(index));
+    }
+
+    /// Forget a repo's cached snapshot.
+    fn forget_cached(&self, path: &Path) {
+        if let Some(w) = &self.cache {
+            w.send(cache::Write::Remove(path.to_path_buf()));
+        }
+    }
+
+    /// Save everything to the cache and wait for the writes to finish. Runs when the app is
+    /// dropped, so it happens on every way out of the main loop.
+    fn shutdown(&mut self) {
+        self.save_view_snapshot();
+        self.save_index();
+        if let Some(w) = &mut self.cache {
+            w.finish();
+        }
     }
 
     pub fn add_existing(&mut self, path: &Path) -> anyhow::Result<bool> {
@@ -309,6 +408,7 @@ impl App {
         if self.view.as_ref().is_some_and(|v| registry::same_path(&v.path, path)) {
             self.close_repo();
         }
+        self.forget_cached(path);
         registry::remove(&mut self.config, path);
         self.entries.retain(|e| !registry::same_path(&e.path, path));
         self.save_config();
@@ -330,6 +430,7 @@ impl App {
         if self.view.as_ref().is_some_and(|v| v.path.starts_with(&path) || registry::same_path(&v.path, &path)) {
             self.close_repo();
         }
+        self.forget_cached(&path);
         if let Some(main) = worktree_of {
             let op = crate::git::ops::worktree_remove(&main, &path.to_string_lossy(), true);
             self.remove_repo(&path);
@@ -406,21 +507,38 @@ impl App {
             self.toast_err(format!("{e:#}"));
             return;
         }
+        // Keep what the repo being left looks like now, for the next time it is opened.
+        self.save_view_snapshot();
         self.next_gen += 1;
         let collapsed = self.config.ui.collapsed_ref_sections.iter().cloned().collect();
         let mut view = RepoView::new(path.clone(), self.next_gen, collapsed);
         view.priority = self.config.ui.priority_branches.clone();
+        // Show the cached snapshot right away; the reads below replace it.
+        if let Some(snap) = self.cache_dir.as_deref().and_then(|d| cache::load_snapshot(d, &path)) {
+            view.hydrate(snap);
+        }
+        let hydrated = view.selected_commit().is_some();
         self.view = Some(view);
         self.config.ui.last_repo = Some(path.clone());
         self.save_config();
         self.start_watcher(&path);
-        self.refresh(true);
+        // History, refs, and status all start now; none waits for another.
+        self.load_log(true);
+        if let Some(v) = &mut self.view {
+            v.log_started_for_open = true;
+        }
+        self.refresh(false);
+        if hydrated {
+            self.on_graph_select();
+        }
         if self.focus == Pane::Diff || self.focus == Pane::Message {
             self.focus = Pane::Graph;
         }
     }
 
-    pub fn close_repo(&mut self) {
+    /// Close the open repo. It is not saved to the cache: this only happens when the repo is
+    /// being removed or deleted.
+    fn close_repo(&mut self) {
         self.watcher = None;
         self.view = None;
         if !matches!(self.focus, Pane::Repos) {
@@ -461,17 +579,27 @@ impl App {
         if full {
             v.refs_signature = 0;
         }
-        if v.refresh_in_flight {
+        if v.refresh_jobs > 0 {
             v.refresh_pending = true;
             return;
         }
-        v.refresh_in_flight = true;
-        let (path, epoch) = (v.path.clone(), v.epoch);
-        self.spawn(move || {
-            let refs = read::refs(&path).map_err(|e| format!("{e:#}"));
-            let status = read::status(&path).map_err(|e| format!("{e:#}"));
-            JobMsg::Refreshed { epoch, refs, status }
-        });
+        v.refresh_jobs = 2;
+        v.refresh_seq += 1;
+        let (path, epoch, seq) = (v.path.clone(), v.epoch, v.refresh_seq);
+        // Separate jobs: refs are quick, while the working-tree scan can take seconds on a
+        // large repo and should not hold the branches (and history) back.
+        let p = path.clone();
+        self.spawn(move || JobMsg::Refs { epoch, result: read::refs(&p).map_err(|e| format!("{e:#}")) });
+        self.spawn(move || JobMsg::Status { epoch, seq, result: read::status(&path).map_err(|e| format!("{e:#}")) });
+    }
+
+    /// One of a refresh's two reads landed; start the queued refresh once both have.
+    fn refresh_job_done(&mut self) {
+        let Some(v) = &mut self.view else { return };
+        v.refresh_jobs = v.refresh_jobs.saturating_sub(1);
+        if v.refresh_jobs == 0 && std::mem::take(&mut v.refresh_pending) {
+            self.refresh(false);
+        }
     }
 
     /// Load history. `reset` starts a new streaming worker (dropping any previous one, which
@@ -643,14 +771,50 @@ impl App {
         self.start_op(op, repo, After::Nothing, false);
     }
 
-    fn start_op(&mut self, op: Op, repo: PathBuf, after: After, show_log: bool) {
+    /// Stage or unstage `paths`, moving them in the file list right away (dimmed until git
+    /// confirms; see [`RepoView::recompute_status`]).
+    pub fn run_index_op(&mut self, op: Op, repo: PathBuf, stage: bool, paths: Vec<String>) {
+        let id = self.reserve_op_id();
+        if let Some(v) = &mut self.view
+            && registry::same_path(&v.path, &repo)
+        {
+            v.pending_index.push(view::PendingIndex { op_id: id, stage, paths, settle_seq: None });
+            v.recompute_status();
+        }
+        self.launch_op(id, op, repo, After::Nothing, true);
+    }
+
+    fn reserve_op_id(&mut self) -> u64 {
         self.next_op += 1;
-        let id = self.next_op;
+        self.next_op
+    }
+
+    fn start_op(&mut self, op: Op, repo: PathBuf, after: After, show_log: bool) {
+        let id = self.reserve_op_id();
+        self.launch_op(id, op, repo, after, show_log);
+    }
+
+    /// Run `op` now, or queue it behind an index-writing op already running on the same repo
+    /// (two at once would race for `index.lock`, and must apply in the order they were asked).
+    fn launch_op(&mut self, id: u64, op: Op, repo: PathBuf, after: After, show_log: bool) {
+        if op.index && self.index_busy(&repo) {
+            self.queued.push_back(QueuedOp { id, op, repo, after, show_log });
+            return;
+        }
+        self.spawn_op(id, op, repo, after, show_log);
+    }
+
+    fn index_busy(&self, repo: &Path) -> bool {
+        self.running.values().any(|r| r.index && registry::same_path(&r.repo, repo))
+            || self.queued.iter().any(|q| q.op.index && registry::same_path(&q.repo, repo))
+    }
+
+    fn spawn_op(&mut self, id: u64, op: Op, repo: PathBuf, after: After, show_log: bool) {
         if op.kind == OpKind::Streaming && show_log {
             self.modals.push(Modal::Log(LogView::new(op.label.clone(), Some(id))));
         }
         self.push_history(format!("── {} ({})", op.label, repo.display()));
-        self.running.insert(id, RunningOp { label: op.label.clone(), repo, after, sync: op.sync });
+        self.running.insert(id, RunningOp { label: op.label.clone(), repo, after, sync: op.sync, index: op.index });
         let tx = self.tx.clone();
         thread::spawn(move || {
             let mut output = String::new();
@@ -708,6 +872,23 @@ impl App {
 
     fn op_finished(&mut self, op_id: u64, success: bool, output: String) {
         let Some(op) = self.running.remove(&op_id) else { return };
+        if op.index
+            && let Some(i) = self.queued.iter().position(|q| registry::same_path(&q.repo, &op.repo))
+            && let Some(q) = self.queued.remove(i)
+        {
+            self.spawn_op(q.id, q.op, q.repo, q.after, q.show_log);
+        }
+        if let Some(v) = &mut self.view
+            && let Some(i) = v.pending_index.iter().position(|p| p.op_id == op_id)
+        {
+            if success {
+                // The refresh started below (or queued behind one in flight) settles it.
+                v.pending_index[i].settle_seq = Some(v.refresh_seq + 1);
+            } else {
+                v.pending_index.remove(i);
+                v.recompute_status();
+            }
+        }
         self.push_history(if success { format!("✓ {}", op.label) } else { format!("✗ {} failed", op.label) });
 
         // Update or open the log window.
@@ -768,12 +949,14 @@ impl App {
 
         // Anything may have changed; refresh whatever shows this repo.
         let active = self.view.as_ref().map(|v| v.path.clone());
-        if let Some(a) = active
-            && (registry::same_path(&a, &op.repo) || a.starts_with(&op.repo) || op.repo.starts_with(&a))
+        if let Some(a) = &active
+            && (registry::same_path(a, &op.repo) || a.starts_with(&op.repo) || op.repo.starts_with(a))
         {
             self.refresh(false);
         }
-        if self.entry_index(&op.repo).is_some() {
+        // The open repo's badge follows its refresh; others need their own read.
+        let is_open = active.as_deref().is_some_and(|a| registry::same_path(a, &op.repo));
+        if !is_open && self.entry_index(&op.repo).is_some() {
             self.refresh_summary(op.repo.clone());
         }
     }
@@ -815,12 +998,13 @@ impl App {
                     let e = &mut self.entries[i];
                     let had_wt = e.summary.as_ref().map(|s| s.worktrees.len()).unwrap_or(0);
                     match result {
-                        Ok(s) => {
+                        Ok((s, remote)) => {
                             let now_wt = s.worktrees.len();
                             e.summary = Some(s);
                             e.error = None;
                             e.missing = false;
-                            if had_wt != now_wt {
+                            let regroup = e.set_remote_url(remote.as_deref());
+                            if had_wt != now_wt || regroup {
                                 self.rebuild_tree();
                             }
                         }
@@ -831,8 +1015,14 @@ impl App {
                     }
                 }
             }
-            JobMsg::Refreshed { epoch, refs, status } => self.apply_refresh(epoch, refs, status),
-            JobMsg::Log { epoch, log_gen, skip, result } => self.apply_log(epoch, log_gen, skip, result),
+            JobMsg::SummarySweepDone => self.save_index(),
+            JobMsg::Refs { epoch, result } => self.apply_refs(epoch, result),
+            JobMsg::Status { epoch, seq, result } => self.apply_status(epoch, seq, result),
+            JobMsg::Log { epoch, log_gen, skip, result } => {
+                self.apply_log(epoch, log_gen, skip, result);
+                // After the selection has settled, so the snapshot keeps the right commit.
+                self.maybe_save_snapshot();
+            }
             JobMsg::Commit { epoch, oid, result } => {
                 let Some(v) = &mut self.view else { return };
                 if v.epoch != epoch || !matches!(v.detail, DetailMode::Loading(o) if o == oid) {
@@ -934,6 +1124,7 @@ impl App {
             }
             JobMsg::Deleted { path, result } => match result {
                 Ok(()) => {
+                    self.forget_cached(&path);
                     registry::remove(&mut self.config, &path);
                     self.entries.retain(|e| !registry::same_path(&e.path, &path));
                     self.save_config();
@@ -967,36 +1158,57 @@ impl App {
         }
     }
 
-    fn apply_refresh(
-        &mut self,
-        epoch: u64,
-        refs: Result<read::RefsData, String>,
-        status: Result<read::StatusData, String>,
-    ) {
+    fn apply_refs(&mut self, epoch: u64, result: Result<read::RefsData, String>) {
         let Some(v) = &mut self.view else { return };
         if v.epoch != epoch {
             return;
         }
-        v.refresh_in_flight = false;
-        let had_wip = v.has_wip_row();
-
-        match refs {
+        match result {
             Ok(r) => {
                 v.refs = Some(r);
                 v.refs_error = None;
             }
             Err(e) => v.refs_error = Some(e),
         }
+        v.refs_fresh = true;
         v.rebuild_ref_rows();
         v.rebuild_labels();
 
-        match status {
-            Ok(s) => {
-                v.status = s;
-                v.status_loaded = true;
-            }
-            Err(e) => v.refs_error = Some(e),
+        let sig = v.compute_refs_signature();
+        // History started at open already reflects these refs: just remember them.
+        let reload_log = if std::mem::take(&mut v.log_started_for_open) {
+            false
+        } else {
+            sig != v.refs_signature || (v.commits.is_empty() && !v.log_loading)
+        };
+        v.refs_signature = sig;
+
+        if reload_log {
+            self.load_log(true);
         }
+        self.update_open_summary();
+        self.maybe_save_snapshot();
+        self.refresh_job_done();
+    }
+
+    fn apply_status(&mut self, epoch: u64, seq: u64, result: Result<read::StatusData, String>) {
+        let Some(v) = &mut self.view else { return };
+        if v.epoch != epoch {
+            return;
+        }
+        let had_wip = v.has_wip_row();
+        match result {
+            Ok(s) => {
+                v.status_base = s;
+                v.status_loaded = true;
+                v.status_error = None;
+            }
+            Err(e) => v.status_error = Some(e),
+        }
+        v.stale_status = false;
+        v.status_fresh = true;
+        v.pending_index.retain(|p| p.settle_seq.is_none_or(|s| s > seq));
+        v.recompute_status_only();
         // Keep the same commit selected when the WIP row appears or disappears.
         let has_wip = v.has_wip_row();
         if had_wip != has_wip && !v.commits.is_empty() {
@@ -1033,26 +1245,12 @@ impl App {
                 }
             }
         }
-
-        let sig = v.compute_refs_signature();
-        let reload_log = sig != v.refs_signature || v.commits.is_empty();
-        v.refs_signature = sig;
-        let pending = std::mem::take(&mut v.refresh_pending);
-        let path = v.path.clone();
-
         if reload_diff {
             self.load_diff();
         }
-        if reload_log {
-            self.load_log(true);
-        }
-        if pending {
-            self.refresh(false);
-        }
-        // Keep the tree badge in sync with what we just saw.
-        if self.entry_index(&path).is_some() {
-            self.refresh_summary(path);
-        }
+        self.update_open_summary();
+        self.maybe_save_snapshot();
+        self.refresh_job_done();
     }
 
     fn apply_log(
@@ -1072,6 +1270,7 @@ impl App {
             Err(e) => {
                 v.log_error = Some(e);
                 v.log_more = false;
+                v.log_fresh = true;
                 return;
             }
         };
@@ -1091,6 +1290,7 @@ impl App {
             v.commits.push(c);
         }
         v.log_more = more;
+        v.log_fresh = true;
         let wip = usize::from(v.has_wip_row());
         if let Some(oid) = v.pending_select {
             if let Some(i) = v.commits.iter().position(|c| c.oid == oid) {
@@ -1115,6 +1315,12 @@ impl App {
         if skip == 0 {
             self.on_graph_select();
         }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 

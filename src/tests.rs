@@ -404,8 +404,30 @@ fn bench_large_repo() {
 
     let t1 = Instant::now();
     let refs = read::refs(&path).unwrap();
+    let refs_time = t1.elapsed();
+    let t1 = Instant::now();
     let status = read::status(&path).unwrap();
-    let refs_status = t1.elapsed();
+    let status_time = t1.elapsed();
+
+    // The disk cache: what a restart or repo switch shows before any of the above finishes.
+    let dir = tempfile::tempdir().unwrap();
+    let snap = crate::cache::RepoSnapshot {
+        version: crate::cache::VERSION,
+        path: path.clone(),
+        refs: refs.clone(),
+        status: status.clone(),
+        commits: first.clone(),
+        selected: None,
+    };
+    let t3 = Instant::now();
+    crate::cache::save_snapshot(dir.path(), &snap).unwrap();
+    let save_time = t3.elapsed();
+    let size = std::fs::metadata(crate::cache::snapshot_path(dir.path(), &path)).map(|m| m.len()).unwrap_or(0);
+    let t3 = Instant::now();
+    let loaded = crate::cache::load_snapshot(dir.path(), &path).unwrap();
+    let mut view = crate::app::view::RepoView::new(path.clone(), 1, Default::default());
+    view.hydrate(loaded);
+    let hydrate_time = t3.elapsed();
 
     // Page through everything, as scrolling to the bottom would.
     let t2 = Instant::now();
@@ -428,7 +450,10 @@ fn bench_large_repo() {
         .unwrap_or_default();
     println!("commits loaded:          {}", commits.len());
     println!("first page (2000):       {first_page:?}  (graph laid out: {first_render_ready:?})");
-    println!("refs + status:           {refs_status:?}  ({} branches, {} changes)", refs.locals.len(), status.total());
+    println!("refs:                    {refs_time:?}  ({} branches)", refs.locals.len());
+    println!("status:                  {status_time:?}  ({} changes)", status.total());
+    println!("cache save:              {save_time:?}  ({} KiB)", size / 1024);
+    println!("cache load + hydrate:    {hydrate_time:?}");
     println!("all remaining pages:     {all:?}");
     println!("max lanes:               {}", rows.iter().map(|r| r.cells.len() / 2).max().unwrap_or(0));
     println!("process memory (tasklist): {mem}");

@@ -29,6 +29,93 @@ fn setup_repo(dir: &Path) {
     }
 }
 
+static FRAME: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A terminal color as CSS, for the HTML frame dump; `None` means the terminal default.
+fn css_color(c: ratatui::style::Color) -> Option<String> {
+    use ratatui::style::Color as C;
+    const BASE: [u32; 16] = [
+        0x000000, 0x800000, 0x008000, 0x808000, 0x000080, 0x800080, 0x008080, 0xc0c0c0, 0x808080, 0xff0000, 0x00ff00,
+        0xffff00, 0x0000ff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    let hex = match c {
+        C::Reset => return None,
+        C::Rgb(r, g, b) => (r as u32) << 16 | (g as u32) << 8 | b as u32,
+        C::Indexed(i) if i < 16 => BASE[i as usize],
+        C::Indexed(i) if i >= 232 => {
+            let v = 8 + 10 * (i as u32 - 232);
+            v << 16 | v << 8 | v
+        }
+        C::Indexed(i) => {
+            let i = i as u32 - 16;
+            let s = |v: u32| if v == 0 { 0 } else { 55 + 40 * v };
+            s(i / 36) << 16 | s(i / 6 % 6) << 8 | s(i % 6)
+        }
+        C::Black => BASE[0],
+        C::Red => BASE[1],
+        C::Green => BASE[2],
+        C::Yellow => BASE[3],
+        C::Blue => BASE[4],
+        C::Magenta => BASE[5],
+        C::Cyan => BASE[6],
+        C::Gray => BASE[7],
+        C::DarkGray => BASE[8],
+        C::LightRed => BASE[9],
+        C::LightGreen => BASE[10],
+        C::LightYellow => BASE[11],
+        C::LightBlue => BASE[12],
+        C::LightMagenta => BASE[13],
+        C::LightCyan => BASE[14],
+        C::White => BASE[15],
+    };
+    Some(format!("#{hex:06x}"))
+}
+
+fn buffer_html(buf: &ratatui::buffer::Buffer) -> String {
+    use ratatui::style::Modifier;
+    let mut out = String::from(
+        "<!doctype html><meta charset=utf-8><body style='margin:0;background:#12151d'><pre style=\"margin:0;\
+         padding:8px;font:14px/1.25 'Cascadia Mono',Consolas,monospace;color:#c5cede\">",
+    );
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            let c = &buf[(x, y)];
+            let mut css = String::new();
+            if let Some(fg) = css_color(c.fg) {
+                css += &format!("color:{fg};");
+            }
+            if let Some(bg) = css_color(c.bg) {
+                css += &format!("background:{bg};");
+            }
+            if c.modifier.contains(Modifier::BOLD) {
+                css += "font-weight:bold;";
+            }
+            if c.modifier.contains(Modifier::ITALIC) {
+                css += "font-style:italic;";
+            }
+            if c.modifier.contains(Modifier::UNDERLINED) {
+                css += "text-decoration:underline;";
+            }
+            if c.modifier.contains(Modifier::CROSSED_OUT) {
+                css += "text-decoration:line-through;";
+            }
+            let sym = match c.symbol() {
+                "<" => "&lt;",
+                ">" => "&gt;",
+                "&" => "&amp;",
+                s => s,
+            };
+            if css.is_empty() {
+                out += sym;
+            } else {
+                out += &format!("<span style=\"{css}\">{sym}</span>");
+            }
+        }
+        out.push('\n');
+    }
+    out + "</pre>"
+}
+
 struct Harness {
     app: App,
     rx: Receiver<AppEvent>,
@@ -37,12 +124,19 @@ struct Harness {
 
 impl Harness {
     fn new(config: &Path) -> Self {
-        let (tx, rx) = mpsc::channel();
-        let app = App::new(config.to_path_buf(), tx);
-        let term = Terminal::new(TestBackend::new(170, 48)).unwrap();
-        let mut h = Self { app, rx, term };
+        let mut h = Self::unsettled(config);
         h.settle();
         h
+    }
+
+    /// Start the app without handling any background results yet. The disk cache lives next
+    /// to the config, so each test has its own.
+    fn unsettled(config: &Path) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let cache = config.parent().unwrap().join("cache");
+        let app = App::new(config.to_path_buf(), Some(cache), tx);
+        let term = Terminal::new(TestBackend::new(170, 48)).unwrap();
+        Self { app, rx, term }
     }
 
     /// Process events until nothing has arrived for a while and no ops are running.
@@ -81,6 +175,12 @@ impl Harness {
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
                 let _ = writeln!(f, "{s}\n{}", "=".repeat(170));
             }
+        }
+        // Set GIT_TUI_HTML=<dir> to write every frame as a colored HTML page (frame-NNNN.html).
+        if let Ok(dir) = std::env::var("GIT_TUI_HTML") {
+            let n = FRAME.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(Path::new(&dir).join(format!("frame-{n:04}.html")), buffer_html(&buf));
         }
         s
     }
@@ -1010,6 +1110,7 @@ fn fetch_in_progress_is_shown_in_branches_and_repos() {
             repo: repo.clone(),
             after: crate::app::actions::After::Nothing,
             sync: Some(crate::git::ops::SyncKind::Fetch),
+            index: false,
         },
     );
     let spin = crate::ui::spin_frame(h.app.spinner);
@@ -1209,4 +1310,209 @@ fn selection_and_discard_buttons() {
     h.click_hit(Hit::Button(Button::DiscardAll), MouseButton::Left);
     let Some(Modal::Confirm(c)) = h.app.modals.last() else { panic!("no confirmation") };
     assert!(c.lines.iter().any(|l| l.contains("b.txt")) && c.lines.iter().any(|l| l.contains("c.txt")));
+}
+
+/// A repo with `a.txt` and `b.txt` modified, open in a harness with the Changes pane focused.
+fn staging_harness(t: &Path) -> (Harness, std::path::PathBuf) {
+    let repo = t.join("pending");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    for f in ["a.txt", "b.txt"] {
+        std::fs::write(repo.join(f), "1\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for f in ["a.txt", "b.txt"] {
+        std::fs::write(repo.join(f), "2\n").unwrap();
+    }
+    let repo = crate::workspace::registry::normalize_path(&repo);
+    let config_path = t.join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    h.key(KeyCode::Char('4'));
+    (h, repo)
+}
+
+/// Put the Changes cursor on `path` in `sec`.
+fn select_file(h: &mut Harness, sec: crate::app::view::FileSection, path: &str) {
+    use crate::app::view::DetailRow;
+    let v = h.app.view.as_mut().unwrap();
+    let row = v
+        .detail_rows
+        .iter()
+        .position(|r| matches!(r, DetailRow::File(s, _) if *s == sec) && v.detail_row_path(r).as_deref() == Some(path))
+        .unwrap_or_else(|| panic!("{path} not in {sec:?}"));
+    v.detail_list.sel = row;
+}
+
+fn shown_in(h: &Harness, path: &str) -> (bool, bool) {
+    let s = &h.app.view.as_ref().unwrap().status;
+    (s.unstaged.iter().any(|f| f.path == path), s.staged.iter().any(|f| f.path == path))
+}
+
+fn failure_shown(h: &Harness) -> bool {
+    h.app.modals.iter().any(|m| matches!(m, Modal::Log(_))) || h.app.toast.as_ref().is_some_and(|(_, err, _)| *err)
+}
+
+#[test]
+fn staging_moves_files_at_once_and_serializes_git() {
+    use crate::app::view::FileSection;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = staging_harness(t.path());
+
+    // `s` moves a.txt to Staged before git has run, with a spinner instead of its kind.
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    h.key(KeyCode::Char('s'));
+    assert_eq!(shown_in(&h, "a.txt"), (false, true));
+    assert!(h.app.view.as_ref().unwrap().is_pending("a.txt"));
+    let spin = crate::ui::spin_frame(h.app.spinner);
+    let screen = h.draw();
+    assert!(screen.contains(&format!("{spin} a.txt")), "{screen}");
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["a.txt"]);
+    assert!(!h.app.view.as_ref().unwrap().is_pending("a.txt"));
+    assert!(h.draw().contains("M a.txt"));
+
+    // Stage b.txt and unstage it again before git catches up: the unstage waits for the stage,
+    // nothing fails, and it ends up unstaged.
+    select_file(&mut h, FileSection::Unstaged, "b.txt");
+    h.key(KeyCode::Char('s'));
+    select_file(&mut h, FileSection::Staged, "b.txt");
+    h.key(KeyCode::Char('u'));
+    assert_eq!(shown_in(&h, "b.txt"), (true, false));
+    h.settle();
+    assert!(!failure_shown(&h));
+    assert_eq!(staged_paths(&repo), ["a.txt"]);
+    assert_eq!(shown_in(&h, "b.txt"), (true, false));
+    assert!(h.app.view.as_ref().unwrap().pending_index.is_empty());
+
+    // Unstage All moves everything at once too.
+    h.key(KeyCode::Char('U'));
+    assert_eq!(shown_in(&h, "a.txt"), (true, false));
+    h.settle();
+    assert!(staged_paths(&repo).is_empty());
+}
+
+#[test]
+fn failed_stage_moves_files_back() {
+    use crate::app::view::FileSection;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = staging_harness(t.path());
+
+    // Another process holds the index lock, so `git add` fails.
+    let lock = repo.join(".git").join("index.lock");
+    std::fs::write(&lock, "").unwrap();
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    h.key(KeyCode::Char('s'));
+    assert_eq!(shown_in(&h, "a.txt"), (false, true));
+    h.settle();
+    std::fs::remove_file(&lock).unwrap();
+    assert!(failure_shown(&h));
+    assert_eq!(shown_in(&h, "a.txt"), (true, false));
+    assert!(h.app.view.as_ref().unwrap().pending_index.is_empty());
+}
+
+#[test]
+fn stale_refresh_does_not_undo_a_finished_stage() {
+    use crate::app::view::FileSection;
+    use crate::event::JobMsg;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = staging_harness(t.path());
+    let before = h.app.view.as_ref().unwrap().status_base.clone();
+
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    h.key(KeyCode::Char('s'));
+    // Handle events until git has finished, but not the refresh that follows.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !h.app.running.is_empty() {
+        let ev = h.rx.recv_timeout(Duration::from_secs(5)).expect("op did not finish");
+        if !matches!(ev, AppEvent::FsChanged(_) | AppEvent::Job(JobMsg::Refs { .. } | JobMsg::Status { .. })) {
+            h.app.handle_event(ev);
+        }
+        assert!(Instant::now() < deadline);
+    }
+    assert_eq!(staged_paths(&repo), ["a.txt"]);
+
+    // A refresh started before git finished arrives with the old status: a.txt stays staged.
+    let v = h.app.view.as_ref().unwrap();
+    let settle = v.pending_index[0].settle_seq.expect("settled after success");
+    let epoch = v.epoch;
+    h.app.view.as_mut().unwrap().refresh_jobs = 1;
+    h.app.handle_event(AppEvent::Job(JobMsg::Status { epoch, seq: settle - 1, result: Ok(before) }));
+    assert_eq!(shown_in(&h, "a.txt"), (false, true));
+    assert!(h.app.view.as_ref().unwrap().is_pending("a.txt"));
+
+    // The real refresh settles it.
+    h.app.refresh(false);
+    h.settle();
+    assert_eq!(shown_in(&h, "a.txt"), (false, true));
+    assert!(h.app.view.as_ref().unwrap().pending_index.is_empty());
+}
+
+#[test]
+fn restart_shows_the_cached_repo_until_fresh_reads_land() {
+    use crate::app::view::FileSection;
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("cached");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "Cached one"]);
+    std::fs::write(repo.join("a.txt"), "2\n").unwrap();
+    let repo = crate::workspace::registry::normalize_path(&repo);
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let snapshot = crate::cache::snapshot_path(&t.path().join("cfg").join("cache"), &repo);
+
+    // First run: open the repo and let everything load; quitting saves the cache.
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    drop(h);
+    assert!(snapshot.exists());
+
+    // Meanwhile history moves on.
+    git(&repo, &["commit", "-q", "-am", "Fresh two"]);
+    std::fs::write(repo.join("a.txt"), "3\n").unwrap();
+
+    // Second run, before any background read has been handled: the cached state is on screen.
+    let mut h = Harness::unsettled(&config_path);
+    assert!(h.app.entries[0].summary.as_ref().is_some_and(|s| s.dirty), "badge from the cache");
+    let screen = h.draw();
+    assert!(screen.contains("Cached one"), "{screen}");
+    assert!(!screen.contains("Fresh two"), "{screen}");
+    assert!(screen.contains("a.txt"), "{screen}");
+    assert!(screen.contains("refreshing"), "{screen}");
+
+    // The cached file lists cannot drive a stage.
+    h.key(KeyCode::Char('4'));
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    h.key(KeyCode::Char('s'));
+    assert!(h.app.running.is_empty());
+    assert!(h.app.view.as_ref().unwrap().pending_index.is_empty());
+    assert!(h.app.toast.as_ref().is_some_and(|(m, _, _)| m.contains("Still checking")));
+
+    // Fresh reads replace it all.
+    h.settle();
+    let screen = h.draw();
+    assert!(!screen.contains("refreshing"), "{screen}");
+    assert!(screen.contains("Fresh two"), "{screen}");
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    h.key(KeyCode::Char('s'));
+    assert_eq!(shown_in(&h, "a.txt"), (false, true));
+    h.settle();
+
+    // Removing the repo from the list forgets its snapshot.
+    h.app.dispatch(crate::app::actions::Action::RemoveRepo(repo.clone()));
+    drop(h);
+    assert!(!snapshot.exists());
 }

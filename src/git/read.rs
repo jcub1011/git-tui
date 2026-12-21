@@ -7,6 +7,7 @@ use git2::{
     BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, RepositoryState, Status,
     StatusOptions, SubmoduleIgnore, SubmoduleStatus,
 };
+use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
 
 pub fn open(path: &Path) -> Result<Repository> {
@@ -17,10 +18,10 @@ pub fn open(path: &Path) -> Result<Repository> {
 // Repo summary (repo tree badges)
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HeadInfo {
     Branch(String),
-    Detached(Oid),
+    Detached(#[serde(with = "super::oid_serde::oid")] Oid),
     Unborn(String),
 }
 
@@ -40,7 +41,7 @@ impl HeadInfo {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RepoSummary {
     pub head: HeadInfo,
     pub ahead: usize,
@@ -85,9 +86,34 @@ pub fn head_info(repo: &Repository) -> HeadInfo {
     }
 }
 
-pub fn summarize(path: &Path) -> Result<RepoSummary> {
+impl RepoSummary {
+    /// The summary of an open repo, built from what its view already read (no second scan).
+    pub fn from_parts(refs: &RefsData, status: &StatusData) -> Self {
+        let (ahead, behind) = refs.current_local().map(|b| (b.ahead, b.behind)).unwrap_or((0, 0));
+        Self {
+            head: refs.head.clone(),
+            ahead,
+            behind,
+            dirty: !status.is_clean(),
+            state: refs.state,
+            worktrees: refs.worktrees.clone(),
+        }
+    }
+}
+
+/// [`summarize`] plus the primary remote URL, read from the same open repository.
+pub fn summarize_with_remote(path: &Path) -> Result<(RepoSummary, Option<String>)> {
     let repo = open(path)?;
-    let head = head_info(&repo);
+    Ok((summarize_repo(&repo), primary_remote_url(&repo)))
+}
+
+#[cfg(test)]
+pub fn summarize(path: &Path) -> Result<RepoSummary> {
+    Ok(summarize_repo(&open(path)?))
+}
+
+fn summarize_repo(repo: &Repository) -> RepoSummary {
+    let head = head_info(repo);
     let (mut ahead, mut behind) = (0, 0);
     if let HeadInfo::Branch(name) = &head
         && let Ok(b) = repo.find_branch(name, BranchType::Local)
@@ -101,14 +127,14 @@ pub fn summarize(path: &Path) -> Result<RepoSummary> {
     let mut opts = StatusOptions::new();
     opts.include_untracked(true).recurse_untracked_dirs(false).exclude_submodules(true);
     let dirty = repo.statuses(Some(&mut opts)).map(|s| !s.is_empty()).unwrap_or(false);
-    Ok(RepoSummary { head, ahead, behind, dirty, state: RepoOpState::from(repo.state()), worktrees: worktrees(&repo) })
+    RepoSummary { head, ahead, behind, dirty, state: RepoOpState::from(repo.state()), worktrees: worktrees(repo) }
 }
 
 // ---------------------------------------------------------------------------------------------
 // Refs
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RepoOpState {
     Clean,
     Merge,
@@ -157,9 +183,10 @@ impl RepoOpState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalBranch {
     pub name: String,
+    #[serde(with = "super::oid_serde::opt")]
     pub oid: Option<Oid>,
     pub upstream: Option<String>,
     pub upstream_gone: bool,
@@ -168,38 +195,41 @@ pub struct LocalBranch {
     pub is_head: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteBranch {
     /// Full short name, e.g. `origin/feature/x`.
     pub name: String,
     /// Branch part, e.g. `feature/x`.
     pub branch: String,
+    #[serde(with = "super::oid_serde::opt")]
     pub oid: Option<Oid>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteInfo {
     pub name: String,
     pub url: String,
     pub branches: Vec<RemoteBranch>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagInfo {
     pub name: String,
     /// The commit the tag ultimately points at.
+    #[serde(with = "super::oid_serde::opt")]
     pub oid: Option<Oid>,
     pub annotated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StashInfo {
     pub index: usize,
     pub message: String,
+    #[serde(with = "super::oid_serde::oid")]
     pub oid: Oid,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorktreeInfo {
     pub name: String,
     pub path: PathBuf,
@@ -208,7 +238,7 @@ pub struct WorktreeInfo {
     pub prunable: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubmoduleInfo {
     pub path: String,
     pub url: String,
@@ -218,9 +248,10 @@ pub struct SubmoduleInfo {
     pub out_of_date: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RefsData {
     pub head: HeadInfo,
+    #[serde(with = "super::oid_serde::opt")]
     pub head_oid: Option<Oid>,
     pub state: RepoOpState,
     pub locals: Vec<LocalBranch>,
@@ -391,7 +422,7 @@ fn natural_key(s: &str) -> Vec<(u8, u64, String)> {
 // Working tree status
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileEntry {
     pub path: String,
     pub old_path: Option<String>,
@@ -399,7 +430,7 @@ pub struct FileEntry {
     pub kind: char,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StatusData {
     pub unstaged: Vec<FileEntry>,
     pub staged: Vec<FileEntry>,
@@ -486,9 +517,11 @@ pub fn status(path: &Path) -> Result<StatusData> {
 // Log
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitRow {
+    #[serde(with = "super::oid_serde::oid")]
     pub oid: Oid,
+    #[serde(with = "super::oid_serde::small")]
     pub parents: SmallVec<[Oid; 2]>,
     pub author: String,
     pub time: i64,

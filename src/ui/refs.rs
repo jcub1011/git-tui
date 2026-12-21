@@ -2,23 +2,25 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Hit, Pane};
 use super::repos::render_row;
-use super::{DIM, pane_block, sel_style, spin_frame};
+use super::{
+    BODY, DEL, Divider, FAINT, LOCAL, LOCAL_DIM, MOD, REMOTE, REMOTE_DIM, STASH, STASH_DIM, TAG, TAG_DIM, TREE,
+    TREE_DIM, pane_frame, pane_title, sel_style, spin_frame,
+};
 use crate::app::App;
 use crate::app::branch_tree::leaf_label;
 use crate::app::view::RefRow;
+use crate::app::view::RefSection;
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Refs;
-    let block = pane_block("Branches", focused);
-    let mut inner = block.inner(area);
-    f.render_widget(block, area);
+    let mut inner = pane_frame(f, area, &pane_title("Branches", focused), Divider::Right);
     app.hits.add(area, Hit::Pane(Pane::Refs));
     // A fetch/pull/push in flight: the ahead/behind counts below are about to change.
     let syncing = app.view.as_ref().and_then(|v| app.syncing(&v.path));
@@ -29,7 +31,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         // Leave room for the corner and the " Branches " title.
         if area.width >= w + 14 {
             let r = Rect { x: area.x + area.width - 1 - w, y: area.y, width: w, height: 1 };
-            f.render_widget(Paragraph::new(Span::styled(label, Style::default().fg(Color::Yellow))), r);
+            f.render_widget(Paragraph::new(Span::styled(label, Style::default().fg(MOD))), r);
         }
     }
     let Some(v) = &mut app.view else { return };
@@ -42,10 +44,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             f,
             fr,
             Style::default(),
-            vec![
-                Span::styled("/ ", Style::default().fg(Color::Yellow)),
-                Span::styled(text, Style::default().fg(Color::Yellow)),
-            ],
+            vec![Span::styled("/ ", Style::default().fg(MOD)), Span::styled(text, Style::default().fg(MOD))],
             vec![],
             inner.width as usize,
         );
@@ -57,12 +56,12 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 
     let Some(refs) = &v.refs else {
-        let msg = v.refs_error.clone().unwrap_or_else(|| "Loading…".into());
+        let msg = v.refs_error.clone().or_else(|| v.status_error.clone()).unwrap_or_else(|| "Loading…".into());
         render_row(
             f,
             Rect { height: 1, ..inner },
             Style::default(),
-            vec![Span::styled(msg, Style::default().fg(DIM))],
+            vec![Span::styled(msg, Style::default().fg(FAINT))],
             vec![],
             inner.width as usize,
         );
@@ -86,57 +85,55 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 let mut right = Vec::new();
                 if *head && collapsed {
                     // The checked-out branch is hidden inside.
-                    right.push(Span::styled("● ", Style::default().fg(Color::Green)));
+                    right.push(Span::styled("● ", Style::default().fg(LOCAL)));
                 }
-                right.push(Span::styled(count.to_string(), Style::default().fg(DIM)));
+                right.push(Span::styled(count.to_string(), Style::default().fg(FAINT)));
                 (
                     vec![
                         Span::raw(indent),
-                        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(DIM)),
-                        Span::styled(
-                            leaf_label(path).to_string(),
-                            Style::default().fg(Color::Gray).add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(FAINT)),
+                        Span::styled(leaf_label(path).to_string(), Style::default().fg(LOCAL_DIM)),
                     ],
                     right,
                 )
             }
             RefRow::Section(sec, n) => {
                 let collapsed = v.collapsed.contains(sec.title()) && v.filter.value.is_empty();
+                // Each section wears its entity's color; an empty one fades out entirely but stays
+                // clickable, since its menu is where the first one gets created.
+                let color = if *n == 0 { FAINT } else { section_color(*sec) };
                 (
                     vec![
-                        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(DIM)),
-                        Span::styled(sec.title(), Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
+                        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(FAINT)),
+                        Span::styled(sec.title(), Style::default().fg(color)),
                     ],
-                    vec![Span::styled(n.to_string(), Style::default().fg(DIM))],
+                    if *n == 0 { vec![] } else { vec![Span::styled(n.to_string(), Style::default().fg(FAINT))] },
                 )
             }
             RefRow::Local(i) => {
                 let b = &refs.locals[*i];
                 let (mark, style) = if b.is_head {
-                    ("● ", Style::default().fg(Color::Green).add_modifier(Modifier::BOLD))
+                    ("● ", Style::default().fg(LOCAL).add_modifier(Modifier::BOLD))
                 } else {
-                    ("  ", Style::default())
+                    ("  ", Style::default().fg(BODY))
                 };
                 let mut right = Vec::new();
                 if b.upstream_gone {
-                    right.push(Span::styled("gone", Style::default().fg(Color::Red)));
-                } else if b.upstream.is_none() {
-                    right.push(Span::styled("local", Style::default().fg(DIM)));
+                    right.push(Span::styled("gone", Style::default().fg(DEL)));
                 }
                 if b.ahead > 0 {
-                    right.push(Span::styled(format!(" ↑{}", b.ahead), Style::default().fg(Color::Green)));
+                    right.push(Span::styled(format!(" ↑{}", b.ahead), Style::default().fg(super::ADD)));
                 }
                 if b.behind > 0 {
-                    right.push(Span::styled(format!(" ↓{}", b.behind), Style::default().fg(Color::LightRed)));
+                    right.push(Span::styled(format!(" ↓{}", b.behind), Style::default().fg(DEL)));
                 }
                 if syncing.is_some() && b.upstream.is_some() && !b.upstream_gone {
-                    right.push(Span::styled(format!(" {spin}"), Style::default().fg(DIM)));
+                    right.push(Span::styled(format!(" {spin}"), Style::default().fg(MOD)));
                 }
                 (
                     vec![
                         Span::raw(indent),
-                        Span::styled(mark, Style::default().fg(Color::Green)),
+                        Span::styled(mark, Style::default().fg(LOCAL)),
                         Span::styled(leaf_label(&b.name).to_string(), style),
                     ],
                     right,
@@ -148,13 +145,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 (
                     vec![
                         Span::raw("  "),
-                        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(DIM)),
-                        Span::styled(
-                            r.name.clone(),
-                            Style::default().fg(Color::LightBlue).add_modifier(Modifier::BOLD),
-                        ),
+                        Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(FAINT)),
+                        Span::styled(r.name.clone(), Style::default().fg(REMOTE)),
                     ],
-                    vec![Span::styled(r.branches.len().to_string(), Style::default().fg(DIM))],
+                    vec![Span::styled(r.branches.len().to_string(), Style::default().fg(FAINT))],
                 )
             }
             RefRow::RemoteBranch(ri, bi) => {
@@ -166,7 +160,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                         Span::raw("  "),
                         Span::styled(
                             leaf_label(&b.branch).to_string(),
-                            Style::default().fg(if tracked { Color::LightBlue } else { Color::Gray }),
+                            Style::default().fg(if tracked { BODY } else { REMOTE_DIM }),
                         ),
                     ],
                     vec![],
@@ -177,10 +171,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 (
                     vec![
                         Span::raw("  "),
-                        Span::styled("◆ ", Style::default().fg(Color::Yellow)),
-                        Span::raw(t.name.clone()),
+                        Span::styled("◆ ", Style::default().fg(TAG)),
+                        Span::styled(t.name.clone(), Style::default().fg(BODY)),
                     ],
-                    if t.annotated { vec![Span::styled("annotated", Style::default().fg(DIM))] } else { vec![] },
+                    if t.annotated { vec![Span::styled("annotated", Style::default().fg(FAINT))] } else { vec![] },
                 )
             }
             RefRow::Stash(i) => {
@@ -188,8 +182,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 (
                     vec![
                         Span::raw("  "),
-                        Span::styled(format!("{{{}}} ", s.index), Style::default().fg(Color::Magenta)),
-                        Span::raw(s.message.clone()),
+                        Span::styled(format!("{{{}}} ", s.index), Style::default().fg(STASH)),
+                        Span::styled(s.message.clone(), Style::default().fg(BODY)),
                     ],
                     vec![],
                 )
@@ -198,19 +192,19 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 let wt = &refs.worktrees[*i];
                 let mut right = Vec::new();
                 if let Some(b) = &wt.branch {
-                    right.push(Span::styled(b.clone(), Style::default().fg(DIM)));
+                    right.push(Span::styled(b.clone(), Style::default().fg(LOCAL_DIM)));
                 }
                 if wt.locked {
-                    right.push(Span::styled(" locked", Style::default().fg(Color::Yellow)));
+                    right.push(Span::styled(" locked", Style::default().fg(MOD)));
                 }
                 if wt.prunable {
-                    right.push(Span::styled(" prunable", Style::default().fg(Color::Red)));
+                    right.push(Span::styled(" prunable", Style::default().fg(DEL)));
                 }
                 (
                     vec![
                         Span::raw("  "),
-                        Span::styled("⎇ ", Style::default().fg(Color::Cyan)),
-                        Span::raw(wt.name.clone()),
+                        Span::styled("⎇ ", Style::default().fg(TREE)),
+                        Span::styled(wt.name.clone(), Style::default().fg(BODY)),
                     ],
                     right,
                 )
@@ -218,23 +212,23 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             RefRow::Submodule(i) => {
                 let s = &refs.submodules[*i];
                 let right = if !s.initialized {
-                    vec![Span::styled("not initialized", Style::default().fg(Color::Yellow))]
+                    vec![Span::styled("not initialized", Style::default().fg(MOD))]
                 } else {
                     let mut r = Vec::new();
                     if s.out_of_date {
-                        r.push(Span::styled("new commits", Style::default().fg(Color::Yellow)));
+                        r.push(Span::styled("new commits", Style::default().fg(MOD)));
                     }
                     if s.dirty {
-                        r.push(Span::styled(" *", Style::default().fg(Color::Yellow)));
+                        r.push(Span::styled(" *", Style::default().fg(MOD)));
                     }
                     r
                 };
                 (
                     vec![
                         Span::raw("  "),
-                        Span::styled("▣ ", Style::default().fg(Color::Cyan)),
+                        Span::styled("▣ ", Style::default().fg(TREE)),
                         // Just the name; the full path is in the tooltip.
-                        Span::raw(leaf_label(&s.path).to_string()),
+                        Span::styled(leaf_label(&s.path).to_string(), Style::default().fg(BODY)),
                     ],
                     right,
                 )
@@ -242,5 +236,16 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
         };
         render_row(f, rect, base, left, right, w);
         app.hits.add(rect, Hit::RefRow(idx));
+    }
+}
+
+/// The (dim) entity color a Branches section header wears.
+fn section_color(sec: RefSection) -> ratatui::style::Color {
+    match sec {
+        RefSection::Local => LOCAL_DIM,
+        RefSection::Remotes => REMOTE_DIM,
+        RefSection::Tags => TAG_DIM,
+        RefSection::Stashes => STASH_DIM,
+        RefSection::Worktrees | RefSection::Submodules => TREE_DIM,
     }
 }

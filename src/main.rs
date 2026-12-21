@@ -2,6 +2,7 @@
 
 mod app;
 mod azure;
+mod cache;
 mod config;
 mod event;
 mod git;
@@ -64,7 +65,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
         }
     });
 
-    let mut app = App::new(config::config_path(), tx);
+    let mut app = App::new(config::config_path(), cache::default_dir(), tx);
     loop {
         terminal.draw(|f| ui::draw(&mut app, f))?;
         // Wait for something to happen; tick periodically for spinners and timers.
@@ -88,5 +89,6 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
             break;
         }
     }
+    // Dropping the app saves the cache (see `App::shutdown`).
     Ok(())
 }

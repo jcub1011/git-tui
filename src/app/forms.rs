@@ -304,7 +304,17 @@ impl App {
                 if let Err(e) = registry::relocate(&mut self.config, &old, &p) {
                     fail!("{e:#}");
                 }
-                self.entries = self.config.repos.iter().map(crate::workspace::RepoEntry::from_config).collect();
+                // Keep what is known about the other repos; only the moved one is read again.
+                let old_entries = std::mem::take(&mut self.entries);
+                self.entries = self
+                    .config
+                    .repos
+                    .iter()
+                    .map(|r| match old_entries.iter().find(|e| registry::same_path(&e.path, &r.path)) {
+                        Some(e) => e.clone(),
+                        None => crate::workspace::RepoEntry::from_config(r, None),
+                    })
+                    .collect();
                 self.save_config();
                 self.rebuild_tree();
                 self.refresh_all_summaries();

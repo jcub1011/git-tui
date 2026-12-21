@@ -509,7 +509,7 @@ impl App {
         let Some(ci) = v.graph_commit_index(row) else {
             // WIP row.
             let items = vec![
-                MenuItem::new("Stage All", Action::run(ops::stage_all(&p), &p)),
+                MenuItem::new("Stage All", Action::StageAll),
                 MenuItem::new("Stash Changes…", Action::OpenForm(FormKind::Stash)),
                 MenuItem::sep(),
                 MenuItem::danger(
@@ -587,7 +587,6 @@ impl App {
         let Some(v) = &self.view else { return };
         let Some(row) = v.detail_rows.get(idx).cloned() else { return };
         let p = v.path.clone();
-        let unborn = v.is_unborn();
         let mut items = Vec::new();
         if v.has_multi_select() {
             let files = |n: usize| if n == 1 { "1 File".to_string() } else { format!("{n} Files") };
@@ -610,12 +609,12 @@ impl App {
         }
         match &row {
             DetailRow::Header(FileSection::Unstaged, _) => {
-                items.push(MenuItem::new("Stage All", Action::run(ops::stage_all(&p), &p)));
+                items.push(MenuItem::new("Stage All", Action::StageAll));
                 items.push(MenuItem::new("Stash Changes…", Action::OpenForm(FormKind::Stash)));
                 items.push(MenuItem::danger("Discard All Unstaged…", Action::DiscardSelected));
             }
             DetailRow::Header(FileSection::Staged, _) => {
-                items.push(MenuItem::new("Unstage All", Action::run(ops::unstage_all(&p, unborn), &p)));
+                items.push(MenuItem::new("Unstage All", Action::UnstageAll));
             }
             DetailRow::File(sec, _) => {
                 let Some(f) = v.detail_row_entry(&row).cloned() else { return };

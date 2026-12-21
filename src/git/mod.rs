@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod graph;
 pub mod log;
+pub mod oid_serde;
 pub mod ops;
 pub mod patch;
 pub mod read;

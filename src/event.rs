@@ -18,14 +18,22 @@ pub enum AppEvent {
 }
 
 pub enum JobMsg {
+    /// A repo's tree badge and primary remote URL.
     Summary {
         path: PathBuf,
-        result: Result<RepoSummary, String>,
+        result: Result<(RepoSummary, Option<String>), String>,
     },
-    Refreshed {
+    /// Every registered repo has been summarized.
+    SummarySweepDone,
+    Refs {
         epoch: u64,
-        refs: Result<RefsData, String>,
-        status: Result<StatusData, String>,
+        result: Result<RefsData, String>,
+    },
+    Status {
+        epoch: u64,
+        /// Which refresh this answers (see `RepoView::refresh_seq`).
+        seq: u64,
+        result: Result<StatusData, String>,
     },
     Log {
         epoch: u64,

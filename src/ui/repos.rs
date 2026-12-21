@@ -2,13 +2,16 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit, Pane};
-use super::{DIM, fit, pane_block, sel_style, spin_frame, title_buttons};
+use super::{
+    ACCENT, ADD, BODY, CONFLICT, DEL, Divider, Emphasis, FAINT, LOCAL, LOCAL_DIM, MOD, MUTED, REPO, fit, pane_frame,
+    pane_title, sel_style, spin_frame, title_buttons,
+};
 use crate::app::App;
 use crate::git::read::RepoOpState;
 use crate::workspace::registry::same_path;
@@ -16,21 +19,21 @@ use crate::workspace::tree::TreeRow;
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Repos;
-    let block = pane_block("Repos", focused);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let inner = pane_frame(f, area, &pane_title("Repos", focused), Divider::Right);
     app.hits.add(area, Hit::Pane(Pane::Repos));
-    title_buttons(f, &mut app.hits, area, 5, &[(" + ".into(), Hit::Button(Button::ReposMenu), false)]);
+    title_buttons(f, &mut app.hits, area, 6, &[(" + ".into(), Hit::Button(Button::ReposMenu), Emphasis::Quiet)]);
 
     if app.tree_rows.is_empty() {
+        let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let say = Style::default().fg(MUTED);
         let lines = vec![
-            Line::from(Span::styled("No repos yet.", Style::default().fg(Color::Gray))),
+            Line::from(Span::styled("No repos yet.", Style::default().fg(BODY))),
             Line::from(""),
-            Line::from(vec![Span::styled("c", Style::default().fg(Color::Cyan)), Span::raw("      clone new")]),
-            Line::from(vec![Span::styled("C", Style::default().fg(Color::Cyan)), Span::raw("      Azure DevOps")]),
-            Line::from(vec![Span::styled("a", Style::default().fg(Color::Cyan)), Span::raw("      add existing")]),
-            Line::from(vec![Span::styled("Ctrl+O", Style::default().fg(Color::Cyan)), Span::raw(" browse")]),
-            Line::from(Span::styled("or click + above", Style::default().fg(DIM))),
+            Line::from(vec![Span::styled("c", key), Span::styled("      clone new", say)]),
+            Line::from(vec![Span::styled("C", key), Span::styled("      Azure DevOps", say)]),
+            Line::from(vec![Span::styled("a", key), Span::styled("      add existing", say)]),
+            Line::from(vec![Span::styled("Ctrl+O", key), Span::styled(" browse", say)]),
+            Line::from(Span::styled("or click + above", Style::default().fg(FAINT))),
         ];
         f.render_widget(Paragraph::new(lines), inner);
         return;
@@ -55,44 +58,44 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             TreeRow::Group { name, context, count, collapsed, .. } => {
                 let arrow = if *collapsed { "▸ " } else { "▾ " };
                 let l = vec![
-                    Span::styled(arrow, Style::default().fg(DIM)),
-                    Span::styled(name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(arrow, Style::default().fg(FAINT)),
+                    Span::styled(name.clone(), Style::default().fg(MUTED)),
                 ];
                 if !context.is_empty() {
-                    extra.push(Span::styled(format!("  {context}"), Style::default().fg(DIM)));
+                    extra.push(Span::styled(format!("  {context}"), Style::default().fg(FAINT)));
                 }
-                (l, vec![Span::styled(format!(" {count}"), Style::default().fg(DIM))])
+                (l, vec![Span::styled(format!(" {count}"), Style::default().fg(FAINT))])
             }
             TreeRow::Clone { entry, depth, single } => {
                 let e = &app.entries[*entry];
                 let is_active = active.as_ref().is_some_and(|a| same_path(a, &e.path));
                 let indent = "  ".repeat(*depth as usize);
                 let marker = if is_active { "● " } else { "  " };
-                let mut name_style = Style::default();
+                let mut name_style = Style::default().fg(BODY);
                 if is_active {
-                    name_style = name_style.fg(Color::Cyan).add_modifier(Modifier::BOLD);
+                    name_style = name_style.fg(REPO).add_modifier(Modifier::BOLD);
                 }
                 if e.missing {
-                    name_style = name_style.fg(DIM).add_modifier(Modifier::CROSSED_OUT);
+                    name_style = name_style.fg(FAINT).add_modifier(Modifier::CROSSED_OUT);
                 }
                 let l = vec![
                     Span::raw(indent),
-                    Span::styled(marker, Style::default().fg(Color::Cyan)),
+                    Span::styled(marker, Style::default().fg(REPO)),
                     Span::styled(e.display_name(), name_style),
                 ];
                 if e.alias.is_some() {
                     // Keep the real folder visible (space permitting) so aliased clones can't be
                     // confused.
-                    extra.push(Span::styled(format!("  {}", e.folder_name()), Style::default().fg(DIM)));
+                    extra.push(Span::styled(format!("  {}", e.folder_name()), Style::default().fg(FAINT)));
                 } else if *single
                     && let Some(r) = &e.remote
                     && !r.name.eq_ignore_ascii_case(&e.folder_name())
                 {
                     // A single-clone group has no header, so show the repo name if it differs.
-                    extra.push(Span::styled(format!(" ({})", r.name), Style::default().fg(DIM)));
+                    extra.push(Span::styled(format!(" ({})", r.name), Style::default().fg(FAINT)));
                 }
                 let spin = app.syncing(&e.path).map(|_| spin_frame(app.spinner));
-                (l, badges(e, spin))
+                (l, badges(e, spin, is_active))
             }
             TreeRow::Worktree { entry, wt, depth } => {
                 let e = &app.entries[*entry];
@@ -105,17 +108,18 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 let name = w.map(|w| w.name.clone()).unwrap_or_default();
                 let branch = w.and_then(|w| w.branch.clone()).unwrap_or_default();
                 let style = if is_active {
-                    Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)
+                    Style::default().fg(REPO).add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(Color::Gray)
+                    Style::default().fg(BODY)
                 };
                 (
                     vec![
                         Span::raw(indent),
-                        Span::styled(if is_active { "● " } else { "  " }, Style::default().fg(Color::Cyan)),
-                        Span::styled(format!("⎇ {name}"), style),
+                        Span::styled(if is_active { "● " } else { "  " }, Style::default().fg(REPO)),
+                        Span::styled("⎇ ", Style::default().fg(super::TREE_DIM)),
+                        Span::styled(name, style),
                     ],
-                    vec![Span::styled(branch, Style::default().fg(DIM))],
+                    vec![Span::styled(branch, Style::default().fg(if is_active { LOCAL } else { LOCAL_DIM }))],
                 )
             }
         };
@@ -125,33 +129,37 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 }
 
 /// `spin` is the spinner glyph to show while a fetch/pull/push runs against the clone.
-fn badges(e: &crate::workspace::RepoEntry, spin: Option<&'static str>) -> Vec<Span<'static>> {
+/// `active` brightens the branch for the open clone.
+fn badges(e: &crate::workspace::RepoEntry, spin: Option<&'static str>, active: bool) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     if e.missing {
-        out.push(Span::styled("missing", Style::default().fg(Color::Red)));
+        out.push(Span::styled("missing", Style::default().fg(CONFLICT)));
         return out;
     }
     let Some(s) = &e.summary else {
         if e.error.is_some() {
-            out.push(Span::styled("error", Style::default().fg(Color::Red)));
+            out.push(Span::styled("error", Style::default().fg(CONFLICT)));
         }
         return out;
     };
     if s.state != RepoOpState::Clean {
-        out.push(Span::styled(format!("{} ", s.state.label()), Style::default().fg(Color::LightRed)));
+        out.push(Span::styled(
+            format!("{} ", s.state.label()),
+            Style::default().fg(CONFLICT).add_modifier(Modifier::BOLD),
+        ));
     }
-    out.push(Span::styled(fit(&s.head.label(), 18), Style::default().fg(Color::Gray)));
+    out.push(Span::styled(fit(&s.head.label(), 18), Style::default().fg(if active { LOCAL } else { LOCAL_DIM })));
     if let Some(spin) = spin {
-        out.push(Span::styled(format!(" {spin}"), Style::default().fg(Color::Yellow)));
+        out.push(Span::styled(format!(" {spin}"), Style::default().fg(MOD)));
     }
     if s.ahead > 0 {
-        out.push(Span::styled(format!(" ↑{}", s.ahead), Style::default().fg(Color::Green)));
+        out.push(Span::styled(format!(" ↑{}", s.ahead), Style::default().fg(ADD)));
     }
     if s.behind > 0 {
-        out.push(Span::styled(format!(" ↓{}", s.behind), Style::default().fg(Color::LightRed)));
+        out.push(Span::styled(format!(" ↓{}", s.behind), Style::default().fg(DEL)));
     }
     if s.dirty {
-        out.push(Span::styled(" *", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)));
+        out.push(Span::styled(" *", Style::default().fg(MOD).add_modifier(Modifier::BOLD)));
     }
     out
 }

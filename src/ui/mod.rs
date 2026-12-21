@@ -15,7 +15,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
@@ -25,24 +25,64 @@ use hit::{Hit, HitMap, Pane, Split};
 // Theme
 // ---------------------------------------------------------------------------------------------
 
-pub const ACCENT: Color = Color::Cyan;
-pub const DIM: Color = Color::DarkGray;
-pub const SEL_FOCUSED: Color = Color::Indexed(24);
-pub const SEL_UNFOCUSED: Color = Color::Indexed(237);
-pub const ADD_BG: Color = Color::Indexed(22);
-pub const DEL_BG: Color = Color::Indexed(52);
-pub const RANGE_BG: Color = Color::Indexed(238);
+// Brightness and weight say how much something matters; hue says what kind of thing it is.
+// Every kind of git object keeps one color family wherever it appears (Branches pane, graph
+// chips, status bar, repo badges), so it can be spotted by color alone.
 
-pub const LANE_COLORS: [Color; 8] = [
-    Color::Cyan,
-    Color::Green,
-    Color::Yellow,
-    Color::Magenta,
-    Color::LightBlue,
-    Color::LightRed,
-    Color::LightGreen,
-    Color::LightMagenta,
-];
+pub const fn rgb(hex: u32) -> Color {
+    Color::Rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+// Text ladder, most to least important.
+/// Tier 1: the current repo, HEAD, commit subjects, the selected row. Use with BOLD.
+pub const INK: Color = rgb(0xF2F5FA);
+/// Tier 2: content — summaries, file names, branch names.
+pub const BODY: Color = rgb(0xC5CEDE);
+/// Tier 3: labels and quiet actions.
+pub const MUTED: Color = rgb(0x8791A8);
+/// Tier 4: counts, directories, column headers, empty sections.
+pub const FAINT: Color = rgb(0x59627A);
+/// Pane dividers.
+pub const RULE: Color = rgb(0x2C3242);
+/// Back-compat name for the faintest readable tier.
+pub const DIM: Color = FAINT;
+
+// Entities: a bright form for the one that matters (HEAD, the open repo), a dim form for the rest.
+pub const LOCAL: Color = rgb(0xB4F07A);
+pub const LOCAL_DIM: Color = rgb(0x86C77E);
+pub const REMOTE: Color = rgb(0x6CB8F0);
+pub const REMOTE_DIM: Color = rgb(0x4F7FA8);
+pub const TAG: Color = rgb(0xF0C36A);
+pub const TAG_DIM: Color = rgb(0xA88A50);
+pub const STASH: Color = rgb(0xCD9CF0);
+pub const STASH_DIM: Color = rgb(0x8C6BA6);
+pub const TREE: Color = rgb(0x5FD0C0);
+pub const TREE_DIM: Color = rgb(0x3F8F86);
+pub const REPO: Color = rgb(0xFFD27A);
+
+// Commit metadata: distinct hues so the columns separate without rules.
+pub const AUTHOR: Color = rgb(0xB7A3E6);
+pub const WHEN: Color = rgb(0x7D8FB8);
+pub const SHA: Color = rgb(0xA38660);
+
+// State.
+pub const ADD: Color = rgb(0x9CD67A);
+pub const DEL: Color = rgb(0xF2788C);
+pub const MOD: Color = rgb(0xE6B062);
+pub const CONFLICT: Color = rgb(0xFF5C5C);
+
+// Focus and selection.
+pub const ACCENT: Color = rgb(0x8AB4FF);
+pub const SEL_FOCUSED: Color = rgb(0x263A5E);
+pub const SEL_UNFOCUSED: Color = rgb(0x22283A);
+pub const RANGE_BG: Color = rgb(0x2E2A44);
+pub const ADD_BG: Color = rgb(0x1E3A24);
+pub const DEL_BG: Color = rgb(0x45202A);
+/// Raised surfaces: chips, the status bar, hunk headers, floating panels.
+pub const SURFACE: Color = rgb(0x1A1E2A);
+pub const CHIP_BG: Color = rgb(0x2C3346);
+
+pub const LANE_COLORS: [Color; 8] = [LOCAL, REMOTE, TAG, STASH, TREE, rgb(0xF28C6B), rgb(0xF07AB0), rgb(0x7AF0C0)];
 
 const SPIN: [&str; 8] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
 
@@ -55,26 +95,65 @@ pub fn sel_style(focused: bool) -> Style {
     Style::default().bg(if focused { SEL_FOCUSED } else { SEL_UNFOCUSED })
 }
 
-pub fn pane_block(title: &str, focused: bool) -> Block<'static> {
-    let color = if focused { ACCENT } else { DIM };
-    Block::default()
-        .borders(Borders::ALL)
-        .border_type(if focused { BorderType::Thick } else { BorderType::Rounded })
-        .border_style(Style::default().fg(color))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default().fg(if focused { ACCENT } else { Color::Gray }).add_modifier(Modifier::BOLD),
-        ))
+/// Which edge of a pane carries its divider rule.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Divider {
+    Left,
+    Right,
+    None,
 }
 
+/// The style of a pane title: periwinkle and underlined when focused, quiet otherwise.
+pub fn title_style(focused: bool) -> Style {
+    if focused {
+        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+    } else {
+        Style::default().fg(MUTED)
+    }
+}
+
+/// Draw an open (borderless) pane: a header row with the title, and a one-column rule on the
+/// `divider` side. Returns the content area, `(x+1, y+1, w-2, h-1)` — the same width a boxed
+/// pane had, one row taller.
+pub fn pane_frame(f: &mut Frame, area: Rect, title: &[Span<'static>], divider: Divider) -> Rect {
+    if area.width < 3 || area.height < 2 {
+        return Rect { width: 0, height: 0, ..area };
+    }
+    let rule_x = match divider {
+        Divider::Left => Some(area.x),
+        Divider::Right => Some(area.x + area.width - 1),
+        Divider::None => None,
+    };
+    if let Some(x) = rule_x {
+        let lines: Vec<Line> = (0..area.height).map(|_| Line::from("│")).collect();
+        f.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(RULE)),
+            Rect { x, y: area.y, width: 1, height: area.height },
+        );
+    }
+    let mut spans = vec![Span::raw(" ")];
+    spans.extend(title.iter().cloned());
+    f.render_widget(
+        Paragraph::new(Line::from(spans)),
+        Rect { x: area.x + 1, y: area.y, width: area.width - 2, height: 1 },
+    );
+    Rect { x: area.x + 1, y: area.y + 1, width: area.width - 2, height: area.height - 1 }
+}
+
+/// A plain text title for [`pane_frame`].
+pub fn pane_title(title: &str, focused: bool) -> Vec<Span<'static>> {
+    vec![Span::styled(title.to_string(), title_style(focused))]
+}
+
+/// Color for a file-status letter.
 pub fn kind_color(kind: char) -> Color {
     match kind {
-        'A' | '?' => Color::Green,
-        'D' => Color::Red,
-        'R' | 'C' => Color::Magenta,
-        'U' => Color::LightRed,
-        'T' => Color::Blue,
-        _ => Color::Yellow,
+        'A' | '?' => ADD,
+        'D' => DEL,
+        'R' | 'C' => STASH,
+        'U' => CONFLICT,
+        'T' => REMOTE,
+        _ => MOD,
     }
 }
 
@@ -150,36 +229,65 @@ pub fn draw_spans(
     cx
 }
 
-pub fn button_style(danger: bool) -> Style {
-    if danger {
-        Style::default().fg(Color::LightRed).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(Color::White).bg(Color::Indexed(238))
+/// How loudly an action asks for attention. Keep at most one `Primary` per pane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Emphasis {
+    /// The action that matters right now: dark text on a solid fill of the given color.
+    Primary(Color),
+    /// A real action with something to act on: a raised chip.
+    Normal,
+    /// A raised chip whose text wears an entity color (e.g. Pop in stash orchid).
+    Tinted(Color),
+    /// Always available, rarely urgent: plain muted text.
+    Quiet,
+    /// Destroys work: rose text.
+    Danger,
+    /// Nothing to act on.
+    Disabled,
+}
+
+pub fn action_style(e: Emphasis) -> Style {
+    match e {
+        Emphasis::Primary(bg) => Style::default().fg(rgb(0x10131A)).bg(bg).add_modifier(Modifier::BOLD),
+        Emphasis::Normal => Style::default().fg(BODY).bg(CHIP_BG),
+        Emphasis::Tinted(fg) => Style::default().fg(fg).bg(CHIP_BG),
+        Emphasis::Quiet => Style::default().fg(MUTED),
+        Emphasis::Danger => Style::default().fg(DEL),
+        Emphasis::Disabled => Style::default().fg(FAINT),
     }
 }
 
-/// Render buttons right-aligned on a pane's top border, after a title of `title_w` columns.
-/// Buttons that don't fit are dropped from the front of the list.
-pub fn title_buttons(f: &mut Frame, hits: &mut HitMap, area: Rect, title_w: usize, buttons: &[(String, Hit, bool)]) {
+/// Render buttons right-aligned on a pane's header row, after a title of `title_w` columns.
+/// Buttons that don't fit are dropped from the front of the list. Returns the x where the
+/// buttons start (the pane's right edge when none are drawn).
+pub fn title_buttons(
+    f: &mut Frame,
+    hits: &mut HitMap,
+    area: Rect,
+    title_w: usize,
+    buttons: &[(String, Hit, Emphasis)],
+) -> u16 {
     let avail = (area.width as usize).saturating_sub(title_w + 4);
     let mut start = 0;
-    let width_of = |bs: &[(String, Hit, bool)]| bs.iter().map(|(l, _, _)| l.width() + 1).sum::<usize>();
+    let width_of = |bs: &[(String, Hit, Emphasis)]| bs.iter().map(|(l, _, _)| l.width() + 1).sum::<usize>();
     while start < buttons.len() && width_of(&buttons[start..]) > avail {
         start += 1;
     }
     let buttons = &buttons[start..];
     if buttons.is_empty() {
-        return;
+        return area.x + area.width;
     }
     let total = width_of(buttons) as u16;
-    let mut x = area.x + area.width - 1 - total;
-    for (label, hit, danger) in buttons {
+    let start_x = area.x + area.width - 1 - total;
+    let mut x = start_x;
+    for (label, hit, emphasis) in buttons {
         let w = label.width() as u16;
         let r = Rect { x, y: area.y, width: w, height: 1 };
-        f.render_widget(Paragraph::new(Span::styled(label.clone(), button_style(*danger))), r);
+        f.render_widget(Paragraph::new(Span::styled(label.clone(), action_style(*emphasis))), r);
         hits.add(r, *hit);
         x += w + 1;
     }
+    start_x
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -312,14 +420,14 @@ fn draw_tooltip(app: &mut App, f: &mut Frame, area: Rect) {
     let block = ratatui::widgets::Block::default()
         .borders(ratatui::widgets::Borders::ALL)
         .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(DIM))
-        .style(Style::default().bg(Color::Indexed(236)).fg(Color::White));
+        .border_style(Style::default().fg(FAINT))
+        .style(Style::default().bg(SURFACE).fg(BODY));
     let text: Vec<Line> = wrapped
         .into_iter()
         .enumerate()
         .map(|(i, l)| {
             let st =
-                if i == 0 { Style::default().add_modifier(Modifier::BOLD) } else { Style::default().fg(Color::Gray) };
+                if i == 0 { Style::default().fg(INK).add_modifier(Modifier::BOLD) } else { Style::default().fg(MUTED) };
             Line::from(Span::styled(l, st))
         })
         .collect();
@@ -358,20 +466,14 @@ fn draw_columns(app: &mut App, f: &mut Frame, area: Rect) {
         app.areas.repos = rects[i];
         repos::draw(app, f, rects[i]);
         let r = rects[i];
-        app.hits.add(
-            Rect { x: r.x + r.width - 1, y: r.y + 1, width: 1, height: r.height.saturating_sub(2) },
-            Hit::Splitter(Split::Repos),
-        );
+        app.hits.add(Rect { x: r.x + r.width - 1, y: r.y, width: 1, height: r.height }, Hit::Splitter(Split::Repos));
         i += 1;
     }
     if show_refs {
         app.areas.refs = rects[i];
         refs::draw(app, f, rects[i]);
         let r = rects[i];
-        app.hits.add(
-            Rect { x: r.x + r.width - 1, y: r.y + 1, width: 1, height: r.height.saturating_sub(2) },
-            Hit::Splitter(Split::Refs),
-        );
+        app.hits.add(Rect { x: r.x + r.width - 1, y: r.y, width: 1, height: r.height }, Hit::Splitter(Split::Refs));
         i += 1;
     }
     app.areas.graph = rects[i];
@@ -379,42 +481,32 @@ fn draw_columns(app: &mut App, f: &mut Frame, area: Rect) {
     app.areas.detail = rects[i + 1];
     detail::draw(app, f, rects[i + 1]);
     let r = rects[i + 1];
-    app.hits
-        .add(Rect { x: r.x, y: r.y + 1, width: 1, height: r.height.saturating_sub(2) }, Hit::Splitter(Split::Detail));
+    app.hits.add(Rect { x: r.x, y: r.y, width: 1, height: r.height }, Hit::Splitter(Split::Detail));
 }
 
 fn draw_welcome(app: &mut App, f: &mut Frame, area: Rect) {
-    let block = pane_block("git-tui", false);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
+    let inner = pane_frame(f, area, &[], Divider::None);
     app.hits.add(area, Hit::Pane(Pane::Graph));
     let key = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let say = Style::default().fg(MUTED);
+    let row = |k: &'static str, pad: usize, text: &'static str| {
+        Line::from(vec![Span::raw("  "), Span::styled(k, key), Span::raw(" ".repeat(pad)), Span::styled(text, say)])
+    };
     let lines = vec![
         Line::from(""),
-        Line::from(Span::styled("  No repository open", Style::default().add_modifier(Modifier::BOLD))),
+        Line::from(Span::styled("  No repository open", Style::default().fg(INK).add_modifier(Modifier::BOLD))),
         Line::from(""),
         Line::from(vec![
-            Span::raw("  Select a repo on the left and press "),
+            Span::styled("  Select a repo on the left and press ", Style::default().fg(BODY)),
             Span::styled("Enter", key),
-            Span::raw(" (or double-click it)."),
+            Span::styled(" (or double-click it).", Style::default().fg(BODY)),
         ]),
-        Line::from(vec![Span::raw("  "), Span::styled("c", key), Span::raw("       clone a new repo from a URL")]),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("C", key),
-            Span::raw("       clone from a list of Azure DevOps repos"),
-        ]),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("a", key),
-            Span::raw("       add an existing clone, or import a folder of clones"),
-        ]),
-        Line::from(vec![
-            Span::raw("  "),
-            Span::styled("Ctrl+O", key),
-            Span::raw("  add an existing clone with the folder picker"),
-        ]),
-        Line::from(vec![Span::raw("  "), Span::styled("?", key), Span::raw("       all keys and mouse actions")]),
+        Line::from(""),
+        row("c", 7, "clone a new repo from a URL"),
+        row("C", 7, "clone from a list of Azure DevOps repos"),
+        row("a", 7, "add an existing clone, or import a folder of clones"),
+        row("Ctrl+O", 2, "add an existing clone with the folder picker"),
+        row("?", 7, "all keys and mouse actions"),
     ];
     f.render_widget(Paragraph::new(lines), inner);
 }
