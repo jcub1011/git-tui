@@ -43,6 +43,8 @@ pub struct UiConfig {
     pub diff_height_pct: u16,
     /// Rows of the commit message box in the Changes pane, its title row included.
     pub message_height: u16,
+    /// Rows of the Changed Files list in the commit view; the message above takes the rest.
+    pub commit_files_height: u16,
     pub show_repos: bool,
     pub show_refs: bool,
     /// Graph shows every branch (true) or only HEAD's history (false).
@@ -67,6 +69,9 @@ pub struct UiConfig {
 
 /// Default height of the commit message box (see [`UiConfig::message_height`]).
 pub const DEFAULT_MESSAGE_HEIGHT: u16 = 8;
+
+/// Default height of the commit view's file list (see [`UiConfig::commit_files_height`]).
+pub const DEFAULT_COMMIT_FILES_HEIGHT: u16 = 12;
 
 /// Column widths and visibility in the History pane. The message column takes what is left.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -96,6 +101,7 @@ impl Default for UiConfig {
             detail_width: 46,
             diff_height_pct: 50,
             message_height: DEFAULT_MESSAGE_HEIGHT,
+            commit_files_height: DEFAULT_COMMIT_FILES_HEIGHT,
             show_repos: true,
             show_refs: true,
             all_branches: true,

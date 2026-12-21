@@ -334,6 +334,10 @@ pub struct RepoView {
     /// Collapsed sections (`section:Unstaged`) and tree folders (`folder:Unstaged:src/app`).
     pub detail_collapsed: HashSet<String>,
     pub detail_list: ListState,
+    /// First wrapped row of the commit view's message on screen.
+    pub commit_msg_scroll: usize,
+    /// Largest `commit_msg_scroll` at the last draw (0 when the message fits).
+    pub commit_msg_max: usize,
     /// Start of a file-range selection in the staging lists (row index); the cursor is
     /// `detail_list.sel`.
     pub detail_anchor: Option<usize>,
@@ -412,6 +416,8 @@ impl RepoView {
             file_tree: false,
             detail_collapsed: HashSet::new(),
             detail_list: ListState::default(),
+            commit_msg_scroll: 0,
+            commit_msg_max: 0,
             detail_anchor: None,
             detail_picked: HashSet::new(),
             message: TextArea::default(),

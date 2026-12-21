@@ -2074,3 +2074,154 @@ fn headers_collapse_and_tree_view_groups_folders() {
     assert!(!h.app.view.as_ref().unwrap().detail_rows.iter().any(|r| matches!(r, DetailRow::Folder { .. })));
     assert!(h.app.hits.rect_of(Hit::Button(Button::CollapseAllFolders)).is_none());
 }
+
+/// A repo whose older commit has `message` (and touches several files) under a short newer
+/// one, with that older commit selected in History.
+fn commit_view_harness(t: &Path, message: &str) -> Harness {
+    let repo = t.join("history");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    for i in 0..5 {
+        std::fs::write(repo.join(format!("f{i}.txt")), "1\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    let msg_file = t.join("msg.txt");
+    std::fs::write(&msg_file, message).unwrap();
+    git(&repo, &["commit", "-q", "--cleanup=verbatim", "-F", msg_file.to_str().unwrap()]);
+    std::fs::write(repo.join("f0.txt"), "2\n").unwrap();
+    git(&repo, &["commit", "-q", "-am", "short"]);
+    let repo = crate::workspace::registry::normalize_path(&repo);
+    let config_path = t.join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo);
+    h.settle();
+    select_commit(&mut h, 1);
+    h
+}
+
+/// Select the `n`th commit in History (0 = newest) and wait for its details.
+fn select_commit(h: &mut Harness, n: usize) {
+    let row = usize::from(h.app.view.as_ref().unwrap().has_wip_row()) + n;
+    h.click_hit(Hit::GraphRow(row), MouseButton::Left);
+    h.settle();
+    assert!(matches!(h.app.view.as_ref().unwrap().detail, crate::app::view::DetailMode::Commit(_)));
+}
+
+/// The text drawn inside `r`, one line per row.
+fn rect_text(h: &Harness, r: ratatui::layout::Rect) -> String {
+    let buf = h.term.backend().buffer();
+    let mut s = String::new();
+    for y in r.y..r.y + r.height {
+        for x in r.x..r.x + r.width {
+            s.push_str(buf[(x, y)].symbol());
+        }
+        s.push('\n');
+    }
+    s
+}
+
+#[test]
+fn commit_view_message_scrolls_instead_of_truncating() {
+    let t = tempfile::tempdir().unwrap();
+    let lines: Vec<String> = (0..60).map(|i| format!("line{i:02}")).collect();
+    let mut h = commit_view_harness(t.path(), &lines.join("\n"));
+    h.draw();
+    let r = h.app.areas.commit_msg;
+    assert!(r.height >= 3, "{r:?}");
+    let text = rect_text(&h, r);
+    assert!(text.contains("line00") && !text.contains("line59") && !text.contains('…'), "{text}");
+    let max = h.app.view.as_ref().unwrap().commit_msg_max;
+    assert_eq!(max, 60 - r.height as usize);
+
+    // Wheel to the bottom, without scrolling past it.
+    for _ in 0..80 {
+        mouse_at(&mut h, MouseEventKind::ScrollDown, r.x + 1, r.y + 1);
+    }
+    let text = rect_text(&h, r);
+    assert!(text.contains("line59") && !text.contains("line00"), "{text}");
+    assert_eq!(h.app.view.as_ref().unwrap().commit_msg_scroll, max);
+    // And back to the top.
+    for _ in 0..80 {
+        mouse_at(&mut h, MouseEventKind::ScrollUp, r.x + 1, r.y + 1);
+    }
+    assert!(rect_text(&h, r).contains("line00"));
+    assert_eq!(h.app.view.as_ref().unwrap().commit_msg_scroll, 0);
+
+    // The wheel over the file list leaves the message alone.
+    let rule = h.app.hits.rect_of(Hit::Splitter(crate::ui::hit::Split::CommitFiles)).unwrap();
+    mouse_at(&mut h, MouseEventKind::ScrollDown, rule.x + 1, rule.y + 2);
+    assert_eq!(h.app.view.as_ref().unwrap().commit_msg_scroll, 0);
+
+    // Another commit starts at the top of its message.
+    for _ in 0..5 {
+        mouse_at(&mut h, MouseEventKind::ScrollDown, r.x + 1, r.y + 1);
+    }
+    assert!(h.app.view.as_ref().unwrap().commit_msg_scroll > 0);
+    select_commit(&mut h, 0);
+    select_commit(&mut h, 1);
+    assert_eq!(h.app.view.as_ref().unwrap().commit_msg_scroll, 0);
+}
+
+#[test]
+fn commit_view_wraps_a_long_subject() {
+    let t = tempfile::tempdir().unwrap();
+    let words: Vec<String> = (0..30).map(|i| format!("w{i:02}")).collect();
+    let mut h = commit_view_harness(t.path(), &words.join(" "));
+    h.draw();
+    let text = rect_text(&h, h.app.areas.commit_msg);
+    for w in &words {
+        assert!(text.contains(w.as_str()), "{w} missing:\n{text}");
+    }
+}
+
+#[test]
+fn commit_view_file_list_resizes_and_takes_spare_rows() {
+    use crate::config::DEFAULT_COMMIT_FILES_HEIGHT;
+    use crate::ui::hit::Split;
+    let t = tempfile::tempdir().unwrap();
+    let lines: Vec<String> = (0..60).map(|i| format!("line{i:02}")).collect();
+    let mut h = commit_view_harness(t.path(), &lines.join("\n"));
+    let rule = |h: &Harness| h.app.hits.rect_of(Hit::Splitter(Split::CommitFiles)).unwrap();
+    let area = h.app.areas.commit;
+    let bottom = area.y + area.height;
+    let start = rule(&h);
+    assert_eq!(bottom - start.y - 1, DEFAULT_COMMIT_FILES_HEIGHT);
+    let msg_h = h.app.areas.commit_msg.height;
+
+    // Drag the rule up: the list grows and the message shrinks by the same amount.
+    let x = start.x + 2;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), x, start.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), x, start.y - 4);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), x, start.y - 4);
+    assert_eq!(h.app.config.ui.commit_files_height, DEFAULT_COMMIT_FILES_HEIGHT + 4);
+    assert_eq!(rule(&h).y, start.y - 4);
+    assert_eq!(h.app.areas.commit_msg.height, msg_h - 4);
+    let saved = crate::config::Config::load(&t.path().join("cfg").join("config.toml")).unwrap();
+    assert_eq!(saved.ui.commit_files_height, DEFAULT_COMMIT_FILES_HEIGHT + 4);
+
+    // Past either end it stops at a usable size.
+    h.app.last_click = None;
+    let top = rule(&h);
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), x, top.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), x, 0);
+    assert_eq!(h.app.areas.commit_msg.height, 3, "the message keeps three rows");
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), x, bottom + 5);
+    assert_eq!(h.app.config.ui.commit_files_height, 2);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), x, bottom + 5);
+
+    // Double-click restores the default.
+    h.app.last_click = None;
+    h.click_hit(Hit::Splitter(Split::CommitFiles), MouseButton::Left);
+    h.click_hit(Hit::Splitter(Split::CommitFiles), MouseButton::Left);
+    assert_eq!(h.app.config.ui.commit_files_height, DEFAULT_COMMIT_FILES_HEIGHT);
+    assert_eq!(rule(&h).y, start.y);
+
+    // A one-line message leaves its spare rows to the file list.
+    select_commit(&mut h, 0);
+    assert_eq!(h.app.areas.commit_msg.height, 1);
+    assert!(bottom - rule(&h).y - 1 > DEFAULT_COMMIT_FILES_HEIGHT);
+}

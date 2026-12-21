@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit, Pane, Split};
@@ -14,12 +14,13 @@ use super::{
     action_style, date_time, draw_spans, fit_left, kind_color, pane_frame, pane_title, rel_time, sel_style, spin_frame,
     title_buttons,
 };
-use crate::app::App;
 use crate::app::branch_tree::leaf_label;
 use crate::app::view::{DetailMode, DetailRow, FileSection};
+use crate::app::{App, Drag};
 use crate::git::read::{RepoOpState, short};
 
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
+    app.areas.commit_msg = Rect::default();
     let focused = matches!(app.focus, Pane::Detail | Pane::Message);
     let wip = app.view.as_ref().is_some_and(|v| matches!(v.detail, DetailMode::Wip));
     let title = if wip { "Changes" } else { "Commit" };
@@ -119,39 +120,43 @@ fn draw_wip(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
+/// Fewest rows the commit view's file list is given (with room for them).
+const MIN_COMMIT_FILES: u16 = 2;
+/// Fewest rows the commit view's message is given (with room for them).
+const MIN_COMMIT_MESSAGE: u16 = 3;
+
+/// The commit view's file list height for an area `total` rows tall with `fixed` rows of details
+/// and rule, leaving the message at least three rows and the list at least two.
+pub fn commit_files_height(wanted: u16, total: u16, fixed: u16) -> u16 {
+    let room = total.saturating_sub(fixed + MIN_COMMIT_MESSAGE).max(MIN_COMMIT_FILES);
+    wanted.clamp(MIN_COMMIT_FILES, room)
+}
+
 fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
-    let Some(v) = &app.view else { return };
+    app.areas.commit = area;
+    let dragging = app.drag == Some(Drag::Split(Split::CommitFiles));
+    let wanted = app.config.ui.commit_files_height;
+    let Some(v) = &mut app.view else { return };
     let DetailMode::Commit(c) = &v.detail else { return };
-    let w = area.width as usize;
+    let w = (area.width as usize).max(1);
+
     // Read top-down by importance: what changed (subject, body), then who and when, then ids.
-    let mut lines = Vec::new();
-    let mut msg_lines: Vec<&str> = c.message.trim_end().lines().collect();
-    let max_msg = (area.height as usize / 3).max(3);
-    let truncated = msg_lines.len() > max_msg;
-    msg_lines.truncate(max_msg);
-    for (i, l) in msg_lines.iter().enumerate() {
-        let st = if i == 0 { Style::default().fg(INK).add_modifier(Modifier::BOLD) } else { Style::default().fg(BODY) };
-        lines.push(Line::from(Span::styled(l.to_string(), st)));
-    }
-    if truncated {
-        lines.push(Line::from(Span::styled("…", Style::default().fg(FAINT))));
-    }
-    lines.push(Line::from(""));
-    lines.push(Line::from(vec![
+    let mut details = vec![Line::from("")];
+    details.push(Line::from(vec![
         Span::styled(c.author.clone(), Style::default().fg(AUTHOR)),
         Span::styled(format!("  {}", rel_time(c.author_time)), Style::default().fg(WHEN)),
     ]));
-    lines.push(Line::from(vec![
+    details.push(Line::from(vec![
         Span::styled(format!("<{}>", c.author_email), Style::default().fg(FAINT)),
         Span::styled(format!("  {}", date_time(c.author_time)), Style::default().fg(FAINT)),
     ]));
     if c.committer != c.author {
-        lines.push(Line::from(Span::styled(
+        details.push(Line::from(Span::styled(
             format!("committed by {} · {}", c.committer, rel_time(c.commit_time)),
             Style::default().fg(FAINT),
         )));
     }
-    lines.push(Line::from(vec![
+    details.push(Line::from(vec![
         Span::styled(short(&c.oid), Style::default().fg(SHA)),
         Span::styled(
             if c.parents.is_empty() {
@@ -166,16 +171,92 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
             Style::default().fg(FAINT),
         ),
     ]));
-    lines.push(Line::from(""));
-    // Rough wrapped height for the header block.
-    let header_h: u16 = lines
+    // Each detail line gets its own rows, so a wrap that differs from the estimate only clips
+    // that line.
+    let details: Vec<(Line, u16)> = details
+        .into_iter()
+        .map(|l| {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            let rows = super::wrap_words(&text, w).len() as u16;
+            (l, rows)
+        })
+        .collect();
+    let details_h: u16 = details.iter().map(|(_, h)| h).sum();
+
+    let fixed = details_h + 1;
+    app.areas.commit_fixed = fixed;
+    let files_h = commit_files_height(wanted, area.height, fixed);
+    let room = area.height.saturating_sub(fixed + files_h) as usize;
+
+    // The message wraps to the pane; when it doesn't fit, it scrolls with a scrollbar in the
+    // last column.
+    let message = c.message.trim_end();
+    let wrap = |width: usize| -> Vec<(usize, String)> {
+        message
+            .lines()
+            .enumerate()
+            .flat_map(|(i, l)| super::wrap_words(l, width.max(1)).into_iter().map(move |r| (i, r)))
+            .collect()
+    };
+    let mut rows = wrap(w);
+    let overflow = rows.len() > room;
+    if overflow && w > 1 {
+        rows = wrap(w - 1);
+    }
+    let msg_h = rows.len().min(room);
+    v.commit_msg_max = rows.len() - msg_h;
+    v.commit_msg_scroll = v.commit_msg_scroll.min(v.commit_msg_max);
+    let scroll = v.commit_msg_scroll;
+
+    let msg_area = Rect { height: msg_h as u16, ..area };
+    let lines: Vec<Line> = rows
         .iter()
-        .map(|l| (l.width().max(1).div_ceil(w.max(1))) as u16)
-        .sum::<u16>()
-        .min(area.height.saturating_sub(3));
-    let [head, list] = Layout::vertical([Constraint::Length(header_h), Constraint::Min(1)]).areas(area);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), head);
-    draw_file_list(app, f, list);
+        .skip(scroll)
+        .take(msg_h)
+        .map(|(i, r)| {
+            let st =
+                if *i == 0 { Style::default().fg(INK).add_modifier(Modifier::BOLD) } else { Style::default().fg(BODY) };
+            Line::from(Span::styled(r.clone(), st))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), msg_area);
+    if overflow && msg_h > 0 {
+        let mut state = ScrollbarState::new(v.commit_msg_max + 1).position(scroll).viewport_content_length(msg_h);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .track_style(Style::default().fg(RULE))
+                .thumb_style(Style::default().fg(FAINT)),
+            msg_area,
+            &mut state,
+        );
+    }
+    app.areas.commit_msg = msg_area;
+
+    let bottom = area.y + area.height;
+    let mut y = area.y + msg_h as u16;
+    for (line, h) in details {
+        let h = h.min(bottom.saturating_sub(y));
+        if h == 0 {
+            break;
+        }
+        f.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), Rect { y, height: h, ..area });
+        y += h;
+    }
+
+    // The rule above the file list resizes it.
+    if y < bottom {
+        let rule = Rect { y, height: 1, ..area };
+        let color = if dragging { ACCENT } else { RULE };
+        f.render_widget(Paragraph::new(Span::styled("─".repeat(w), Style::default().fg(color))), rule);
+        y += 1;
+        let list = Rect { y, height: bottom - y, ..area };
+        draw_file_list(app, f, list);
+        app.hits.add(rule, Hit::Splitter(Split::CommitFiles));
+    }
 }
 
 fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {

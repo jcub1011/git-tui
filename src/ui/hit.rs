@@ -21,6 +21,8 @@ pub enum Split {
     Diff,
     /// The top edge of the commit message box (resizes it vertically).
     Message,
+    /// The rule above the commit view's Changed Files list.
+    CommitFiles,
 }
 
 /// Columns of the History pane.

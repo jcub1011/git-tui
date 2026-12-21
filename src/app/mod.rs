@@ -79,6 +79,12 @@ pub struct Areas {
     pub diff: Rect,
     /// The Changes pane area shared by the file lists and the commit message box.
     pub wip: Rect,
+    /// The commit view's area (message, details and file list).
+    pub commit: Rect,
+    /// The commit view's scrollable message; empty when no commit is shown.
+    pub commit_msg: Rect,
+    /// Rows of the commit view between the message and the file list (details and rule).
+    pub commit_fixed: u16,
     /// History columns from the last draw: (start x, end x exclusive), indexed by `Column`.
     pub history_cols: [Option<(u16, u16)>; 5],
 }
@@ -1077,6 +1083,7 @@ impl App {
                 match result {
                     Ok(c) => {
                         v.detail = DetailMode::Commit(Box::new(c));
+                        v.commit_msg_scroll = 0;
                         v.rebuild_detail_rows();
                     }
                     Err(e) => {

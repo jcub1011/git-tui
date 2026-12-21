@@ -375,7 +375,7 @@ pub fn draw(app: &mut App, f: &mut Frame) {
 }
 
 /// Wrap at spaces where possible; words longer than a line (paths, URLs) are split.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for word in text.split(' ') {

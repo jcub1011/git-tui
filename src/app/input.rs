@@ -959,6 +959,10 @@ impl App {
                 self.config.ui.message_height = crate::config::DEFAULT_MESSAGE_HEIGHT;
                 self.save_config();
             }
+            Hit::Splitter(Split::CommitFiles) if double => {
+                self.config.ui.commit_files_height = crate::config::DEFAULT_COMMIT_FILES_HEIGHT;
+                self.save_config();
+            }
             Hit::Splitter(s) => self.drag = Some(Drag::Split(s)),
             Hit::ColumnDivider(c) => {
                 if double {
@@ -1365,6 +1369,13 @@ impl App {
                         let h = bottom.saturating_sub(y);
                         self.config.ui.message_height = crate::ui::detail::message_height(h, a.wip.height);
                     }
+                    Split::CommitFiles => {
+                        // The rule follows the pointer: everything below it is the file list.
+                        let bottom = a.commit.y + a.commit.height;
+                        let h = bottom.saturating_sub(y + 1);
+                        self.config.ui.commit_files_height =
+                            crate::ui::detail::commit_files_height(h, a.commit.height, a.commit_fixed);
+                    }
                     Split::Diff => {
                         let bottom = a.main.y + a.main.height;
                         let h = bottom.saturating_sub(y);
@@ -1466,7 +1477,13 @@ impl App {
                 self.maybe_load_more();
             }
             Pane::Detail => {
+                let over_message = self.areas.commit_msg.contains(ratatui::layout::Position { x, y });
                 if let Some(v) = &mut self.view {
+                    if over_message && matches!(v.detail, super::view::DetailMode::Commit(_)) {
+                        v.commit_msg_scroll =
+                            (v.commit_msg_scroll as isize + delta).clamp(0, v.commit_msg_max as isize) as usize;
+                        return;
+                    }
                     let n = v.detail_rows.len();
                     v.detail_list.scroll_by(delta, n);
                 }

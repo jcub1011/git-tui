@@ -57,7 +57,9 @@ impl App {
         let one = |s: &str| Some(vec![s.to_string()]);
         match hit {
             Hit::Button(b) => self.button_tooltip(b).map(|s| vec![s]),
-            Hit::Splitter(crate::ui::hit::Split::Message) => one("Drag to resize · double-click to reset"),
+            Hit::Splitter(crate::ui::hit::Split::Message | crate::ui::hit::Split::CommitFiles) => {
+                one("Drag to resize · double-click to reset")
+            }
             Hit::Splitter(_) => one("Drag to resize"),
             Hit::ColumnDivider(Column::Graph) => one("Drag to resize the graph · double-click to fit it to the lanes"),
             Hit::ColumnDivider(_) => one("Drag to resize · double-click to reset"),
