@@ -61,6 +61,7 @@ impl App {
             items.push(MenuItem::new("Restore Previous Message", Action::AiUndo));
         }
         items.push(MenuItem::sep());
+        items.push(MenuItem::new("Git Config…", Action::OpenGitConfig(v.path.clone())));
         items.push(MenuItem::new("AI Settings…", Action::OpenAiSettings));
         self.push_menu("Commit Message", x, y, items);
     }
@@ -112,6 +113,7 @@ impl App {
                         "Set Alias…",
                         Action::OpenForm(FormKind::Alias(AliasTarget::Clone(p.clone()))),
                     ));
+                    items.push(MenuItem::new("Git Config…", Action::OpenGitConfig(p.clone())));
                     if single && let Some(key) = e.remote.as_ref().map(|r| r.key.clone()) {
                         // Its group has no header row yet; let the alias be set ahead of time.
                         items.push(MenuItem::new(

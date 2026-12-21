@@ -81,6 +81,8 @@ pub enum Button {
     ShowRepos,
     ShowRefs,
     Help,
+    /// The error message in the status bar: opens the command log with the full text.
+    ErrorToast,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

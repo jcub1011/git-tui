@@ -4,6 +4,7 @@
 
 pub mod cli;
 pub mod graph;
+pub mod identity;
 pub mod log;
 pub mod oid_serde;
 pub mod ops;

@@ -121,6 +121,7 @@ impl App {
                 Button::ShowRepos => "Show or hide the Repos pane (F2)",
                 Button::ShowRefs => "Show or hide the Branches pane (F3)",
                 Button::Help => "Every key and mouse action (?)",
+                Button::ErrorToast => "Show the full error in the command log, where c copies it (L)",
             }
             .to_string(),
         )

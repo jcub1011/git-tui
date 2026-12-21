@@ -98,6 +98,8 @@ pub struct Field {
     pub options_note: Option<String>,
     /// Not drawn and skipped by focus movement.
     pub hidden: bool,
+    /// Drawn greyed out, skipped by focus movement, and not editable.
+    pub disabled: bool,
 }
 
 impl Field {
@@ -112,6 +114,7 @@ impl Field {
             options: Vec::new(),
             options_note: None,
             hidden: false,
+            disabled: false,
         }
     }
     pub fn combo(label: impl Into<String>, value: impl Into<String>, options: Vec<String>) -> Self {
@@ -126,6 +129,10 @@ impl Field {
     }
     pub fn check(label: impl Into<String>, checked: bool) -> Self {
         Self { kind: FieldKind::Check, checked, ..Self::text(label, "") }
+    }
+    /// Whether focus can land here.
+    pub fn focusable(&self) -> bool {
+        !self.hidden && !self.disabled
     }
 }
 
@@ -178,7 +185,7 @@ impl Form {
         let mut i = self.focus as isize;
         for _ in 0..n {
             i = (i + delta.signum()).rem_euclid(n);
-            if !self.fields[i as usize].hidden {
+            if self.fields[i as usize].focusable() {
                 break;
             }
         }
@@ -193,6 +200,20 @@ impl Form {
         let Some(f) = self.fields.get_mut(i) else { return };
         f.hidden = hidden;
         if hidden {
+            if self.dropdown.is_some_and(|d| d.field == i) {
+                self.dropdown = None;
+            }
+            if self.focus == i {
+                self.move_focus(1);
+            }
+        }
+    }
+
+    /// Enable or disable field `i`; disabling the focused field moves focus to the next one.
+    pub fn set_disabled(&mut self, i: usize, disabled: bool) {
+        let Some(f) = self.fields.get_mut(i) else { return };
+        f.disabled = disabled;
+        if disabled {
             if self.dropdown.is_some_and(|d| d.field == i) {
                 self.dropdown = None;
             }
@@ -465,5 +486,21 @@ mod tests {
         f.focus = 1;
         f.set_hidden(1, true);
         assert_eq!(f.focus, 2);
+    }
+
+    #[test]
+    fn focus_skips_disabled_fields() {
+        let mut f = form();
+        f.set_disabled(1, true);
+        f.move_focus(1);
+        assert_eq!(f.focus, 2);
+        f.move_focus(-1);
+        assert_eq!(f.focus, 0);
+        f.focus = 1;
+        f.set_disabled(1, true);
+        assert_eq!(f.focus, 2);
+        f.set_disabled(1, false);
+        f.move_focus(-1);
+        assert_eq!(f.focus, 1);
     }
 }

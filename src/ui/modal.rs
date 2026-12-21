@@ -132,8 +132,10 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
         if y >= bottom.saturating_sub(1) {
             break;
         }
-        let focused = i == form.focus;
-        let label_style = if focused {
+        let focused = i == form.focus && !field.disabled;
+        let label_style = if field.disabled {
+            Style::default().fg(DIM)
+        } else if focused {
             Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(super::MUTED)
@@ -160,8 +162,12 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
                 // A combo field keeps its last three cells for the ▾ button.
                 let ir = if combo { Rect { width: full.width.saturating_sub(3), ..full } } else { full };
                 let (text, cur) = field.input.view(ir.width.saturating_sub(1) as usize);
-                let bg = if focused { super::CHIP_BG } else { super::SEL_UNFOCUSED };
-                f.render_widget(Paragraph::new(text).style(Style::default().bg(bg)), ir);
+                let st = if field.disabled {
+                    Style::default().fg(DIM)
+                } else {
+                    Style::default().bg(if focused { super::CHIP_BG } else { super::SEL_UNFOCUSED })
+                };
+                f.render_widget(Paragraph::new(text).style(st), ir);
                 if focused && top {
                     f.set_cursor_position(Position { x: ir.x + cur as u16, y: ir.y });
                 }
@@ -369,12 +375,25 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect, lv: &mut crate::app::modal
         Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), height: h as u16, ..inner },
     );
     let by = inner.y + inner.height.saturating_sub(1);
-    let hint = if lv.done.is_none() { "Esc hides this window; the command keeps running" } else { "Esc to close" };
+    let hint = if lv.done.is_none() {
+        "c copies · Esc hides this window; the command keeps running"
+    } else {
+        "c copies everything · Esc to close"
+    };
     f.render_widget(
         Paragraph::new(Span::styled(hint, Style::default().fg(DIM))),
-        Rect { x: inner.x + 1, y: by, width: inner.width.saturating_sub(12), height: 1 },
+        Rect { x: inner.x + 1, y: by, width: inner.width.saturating_sub(20), height: 1 },
     );
-    buttons(f, app, inner, by, &[(" Close ".into(), ModalHit::Ok, action_style(Emphasis::Normal))]);
+    buttons(
+        f,
+        app,
+        inner,
+        by,
+        &[
+            (" Copy ".into(), ModalHit::Extra, action_style(Emphasis::Normal)),
+            (" Close ".into(), ModalHit::Ok, action_style(Emphasis::Normal)),
+        ],
+    );
 }
 
 fn draw_import(f: &mut Frame, app: &mut App, area: Rect, imp: &mut crate::app::modal::Import) {

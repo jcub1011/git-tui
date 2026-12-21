@@ -12,6 +12,8 @@ use crate::git::read::{CommitDetail, CommitRow, FileDiff, RefsData, RepoSummary,
 #[allow(clippy::large_enum_variant)]
 pub enum AppEvent {
     Input(Event),
+    /// Terminal input could not be read, repeatedly; the main loop ends the app with this.
+    InputFailed(String),
     Job(JobMsg),
     /// Something changed on disk in the watched repo.
     FsChanged(PathBuf),

@@ -60,14 +60,30 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let right_w = help.width() + toggles_w;
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
     let avail = (area.width as usize).saturating_sub(left_w + right_w + 2);
+    let mut toast_hit = None;
     if let Some((msg, err, _)) = &app.toast {
         let style =
             if *err { Style::default().fg(CONFLICT).add_modifier(Modifier::BOLD) } else { Style::default().fg(BODY) };
-        spans.push(Span::styled(format!("  {}", fit(msg, avail.saturating_sub(2))), style));
+        // An error points at the command log, which holds its full text and can copy it.
+        let more = if *err { " · L for details" } else { "" };
+        let room = avail.saturating_sub(2);
+        let more = if msg.width() + more.width() <= room || room > 40 { more } else { "" };
+        let text = format!("  {}", fit(msg, room.saturating_sub(more.width())));
+        let w = (text.width() + more.width()) as u16;
+        spans.push(Span::styled(text, style));
+        if !more.is_empty() {
+            spans.push(Span::styled(more, Style::default().fg(MUTED)));
+        }
+        if *err {
+            toast_hit = Some(Rect { x: area.x + left_w as u16, y: area.y, width: w, height: 1 });
+        }
     }
     let used: usize = spans.iter().map(|s| s.content.width()).sum();
     spans.push(Span::raw(" ".repeat((area.width as usize).saturating_sub(used + right_w))));
     f.render_widget(Paragraph::new(Line::from(spans)).style(bg), area);
+    if let Some(r) = toast_hit {
+        app.hits.add(r, Hit::Button(Button::ErrorToast));
+    }
 
     if area.width as usize > right_w + 20 {
         let mut x = area.x + area.width - right_w as u16;

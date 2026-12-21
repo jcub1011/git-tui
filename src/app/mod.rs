@@ -122,6 +122,11 @@ pub struct App {
     pub last_summary_sweep: Instant,
     pub spinner: usize,
     pub quit: bool,
+    /// Set when the screen may hold something the app did not draw; the main loop then
+    /// repaints everything and turns mouse capture and bracketed paste back on.
+    pub redraw_all: bool,
+    /// Opened on first copy (see [`App::copy_text`]).
+    clipboard: Option<arboard::Clipboard>,
     /// The native folder picker is open (it runs on its own thread).
     pub picker_open: bool,
     /// What the mouse is resting on, for tooltips.
@@ -170,6 +175,8 @@ impl App {
             last_summary_sweep: Instant::now(),
             spinner: 0,
             quit: false,
+            redraw_all: false,
+            clipboard: None,
             picker_open: false,
             hover: None,
             azure_cache: HashMap::new(),
@@ -215,6 +222,24 @@ impl App {
 
     pub fn toast_info(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), false, Instant::now()));
+    }
+
+    /// Put `text` on the system clipboard and say so.
+    pub fn copy_text(&mut self, text: String) {
+        let lines = text.lines().count();
+        // Kept for the app's lifetime: on Linux the clipboard empties when its owner is dropped.
+        let res = match &mut self.clipboard {
+            Some(c) => c.set_text(text),
+            None => arboard::Clipboard::new().and_then(|mut c| {
+                let r = c.set_text(text);
+                self.clipboard = Some(c);
+                r
+            }),
+        };
+        match res {
+            Ok(()) => self.toast_info(format!("Copied {lines} line(s) to the clipboard")),
+            Err(e) => self.toast_err(format!("Couldn't copy to the clipboard: {e}")),
+        }
     }
 
     pub fn toast_err(&mut self, msg: impl Into<String>) {
@@ -460,24 +485,25 @@ impl App {
     fn open_external(&mut self, path: &Path, terminal: bool) {
         let res = if cfg!(windows) {
             if terminal {
-                std::process::Command::new("wt")
-                    .args(["-d", &path.to_string_lossy()])
-                    .spawn()
-                    .or_else(|_| {
-                        std::process::Command::new("cmd")
-                            .args(["/C", "start", "", "/D", &path.to_string_lossy(), "cmd"])
-                            .spawn()
-                    })
-                    .map(|_| ())
+                launch(std::process::Command::new("wt").args(["-d", &path.to_string_lossy()])).or_else(|_| {
+                    launch(std::process::Command::new("cmd").args([
+                        "/C",
+                        "start",
+                        "",
+                        "/D",
+                        &path.to_string_lossy(),
+                        "cmd",
+                    ]))
+                })
             } else {
-                std::process::Command::new("explorer").arg(path).spawn().map(|_| ())
+                launch(std::process::Command::new("explorer").arg(path))
             }
         } else if cfg!(target_os = "macos") {
             let mut c = std::process::Command::new("open");
             if terminal {
                 c.args(["-a", "Terminal"]);
             }
-            c.arg(path).spawn().map(|_| ())
+            launch(c.arg(path))
         } else {
             let prog = if terminal {
                 std::env::var("TERMINAL").unwrap_or_else(|_| "x-terminal-emulator".into())
@@ -490,24 +516,26 @@ impl App {
             } else {
                 c.arg(path);
             }
-            c.spawn().map(|_| ())
+            launch(&mut c)
         };
         if let Err(e) = res {
             self.toast_err(format!("Could not open: {e}"));
         }
+        self.redraw_all = true;
     }
 
     fn open_file(&mut self, path: &Path) {
         let res = if cfg!(windows) {
-            std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path).spawn().map(|_| ())
+            launch(std::process::Command::new("cmd").args(["/C", "start", ""]).arg(path))
         } else if cfg!(target_os = "macos") {
-            std::process::Command::new("open").arg(path).spawn().map(|_| ())
+            launch(std::process::Command::new("open").arg(path))
         } else {
-            std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ())
+            launch(std::process::Command::new("xdg-open").arg(path))
         };
         if let Err(e) = res {
             self.toast_err(format!("Could not open file: {e}"));
         }
+        self.redraw_all = true;
     }
 
     // ---------------------------------------------------------------------------------------
@@ -982,6 +1010,8 @@ impl App {
     pub fn handle_event(&mut self, ev: AppEvent) {
         match ev {
             AppEvent::Input(e) => self.handle_input(e),
+            // Handled by the main loop, which ends the app.
+            AppEvent::InputFailed(_) => {}
             AppEvent::Job(j) => self.handle_job(j),
             AppEvent::FsChanged(root) => {
                 if self.view.as_ref().is_some_and(|v| v.path == root) {
@@ -1389,4 +1419,21 @@ fn is_relevant_change(repo: Option<&git2::Repository>, root: &Path, path: &Path)
         Some(r) => !r.is_path_ignored(rel).unwrap_or(false),
         None => true,
     }
+}
+
+/// Start a program the user asked to open (an editor, file manager, terminal) without letting
+/// it share this app's console. An inherited console lets the program (VS Code's launcher, for
+/// one) print over the screen and change the console's input modes, which turns mouse
+/// capture off so a right-click pastes the clipboard as keystrokes.
+fn launch(cmd: &mut std::process::Command) -> std::io::Result<()> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: a hidden console of its own. `start` still gives a console program
+        // it launches (the "Open Terminal Here" fallback) a new visible window.
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn().map(|_| ())
 }

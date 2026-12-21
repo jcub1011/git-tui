@@ -35,6 +35,7 @@ impl App {
         if let Some(Modal::Form(mut f)) = self.modals.pop_if(|m| matches!(m, Modal::Form(_))) {
             if let Some(field) = f.fields.get_mut(f.focus)
                 && field.kind != FieldKind::Check
+                && !field.disabled
             {
                 field.input.insert_str(s.trim());
                 field.touched = true;
@@ -634,7 +635,8 @@ impl App {
                 _ => self.modals.push(Modal::Menu(menu)),
             },
             Modal::Form(mut form) => {
-                let kind = form.fields.get(form.focus).map(|f| f.kind);
+                // A disabled field takes no input (focus normally never rests on one).
+                let kind = form.fields.get(form.focus).filter(|f| !f.disabled).map(|f| f.kind);
                 let alt = k.modifiers.contains(KeyModifiers::ALT);
                 // An open dropdown takes navigation keys first.
                 if form.dropdown.is_some() {
@@ -723,9 +725,11 @@ impl App {
                     KeyCode::Char(' ') if kind == Some(FieldKind::Check) => {
                         let f = &mut form.fields[form.focus];
                         f.checked = !f.checked;
+                        Self::form_changed(&mut form);
+                        self.after_form_changed(&mut form);
                     }
                     _ => {
-                        if kind != Some(FieldKind::Check) {
+                        if kind.is_some_and(|k| k != FieldKind::Check) {
                             let f = &mut form.fields[form.focus];
                             let before = f.input.value.clone();
                             if f.input.handle_key(&k) {
@@ -780,6 +784,7 @@ impl App {
                     KeyCode::PageUp => lv.offset = lv.offset.saturating_sub(h),
                     KeyCode::Home | KeyCode::Char('g') => lv.offset = 0,
                     KeyCode::End | KeyCode::Char('G') => lv.offset = max,
+                    KeyCode::Char('c') | KeyCode::Char('y') => self.copy_text(lv.lines.join("\n")),
                     _ => {}
                 }
                 lv.follow = lv.offset >= max;
@@ -1170,6 +1175,7 @@ impl App {
             Button::ShowRepos => self.toggle_repos_pane(),
             Button::ShowRefs => self.toggle_refs_pane(),
             Button::Help => self.dispatch(Action::Help),
+            Button::ErrorToast => self.dispatch(Action::ShowLog),
         }
     }
 
@@ -1197,12 +1203,17 @@ impl App {
                         self.form_browse(i, b);
                     }
                 }
+                ModalHit::Field(i) if form.fields.get(i).is_some_and(|f| f.disabled) => {
+                    self.modals.push(Modal::Form(form));
+                }
                 ModalHit::Field(i) => {
-                    if form.fields.get(i).is_some_and(|f| f.kind == FieldKind::Check) {
-                        form.fields[i].checked = !form.fields[i].checked;
-                    }
                     form.focus = i;
                     form.dropdown = None;
+                    if form.fields.get(i).is_some_and(|f| f.kind == FieldKind::Check) {
+                        form.fields[i].checked = !form.fields[i].checked;
+                        Self::form_changed(&mut form);
+                        self.after_form_changed(&mut form);
+                    }
                     self.modals.push(Modal::Form(form));
                 }
                 ModalHit::DropToggle(i) => {
@@ -1241,6 +1252,10 @@ impl App {
             },
             (Modal::Log(lv), Hit::Modal(h)) => match h {
                 ModalHit::Ok | ModalHit::Cancel => {}
+                ModalHit::Extra => {
+                    self.copy_text(lv.lines.join("\n"));
+                    self.modals.push(Modal::Log(lv));
+                }
                 _ => self.modals.push(Modal::Log(lv)),
             },
             (Modal::Import(mut imp), Hit::Modal(h)) => match h {

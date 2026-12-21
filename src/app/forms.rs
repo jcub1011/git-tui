@@ -1,13 +1,27 @@
 //! Opening and submitting form dialogs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::App;
 use super::actions::{Action, After, AliasTarget, FormKind, split_remote};
 use super::modal::{Browse, Field, Form, Import, Modal};
 use crate::event::JobMsg;
+use crate::git::identity::{self, IdentityScopes};
 use crate::git::ops;
 use crate::workspace::{import, registry, url};
+
+/// State of the Git Config dialog (see [`App::open_git_config`]).
+#[derive(Debug, Clone)]
+pub struct GitConfigForm {
+    pub repo: PathBuf,
+    /// The identity as read when the dialog opened.
+    pub scopes: IdentityScopes,
+    /// Name and email for local mode, kept while the fields show the global values so checking
+    /// the box again brings back what was typed.
+    pub draft: (String, String),
+    /// Whether the fields hold the local draft (the box's state at the last change).
+    pub local: bool,
+}
 
 impl App {
     pub fn open_clone_form(&mut self, url_value: String) {
@@ -82,6 +96,7 @@ impl App {
                 f
             }
             FormKind::AiSettings(_) => return self.open_ai_settings(),
+            FormKind::GitConfig(gc) => return self.open_git_config(gc.repo.clone()),
             FormKind::CloneNew => return self.open_clone_form(String::new()),
             FormKind::AddExisting => {
                 let start = self
@@ -227,6 +242,42 @@ impl App {
         self.modals.push(Modal::Form(form));
     }
 
+    /// The Git Config dialog: use the global identity, or a name and email for this repo only.
+    pub fn open_git_config(&mut self, repo: PathBuf) {
+        let scopes = match identity::identity_scopes(&repo) {
+            Ok(s) => s,
+            Err(e) => return self.toast_err(format!("Couldn't read the git config: {e:#}")),
+        };
+        let local = !scopes.local.is_empty();
+        let (l, g) = (&scopes.local, &scopes.global);
+        // Local mode starts from the local values, falling back to the global ones.
+        let draft = (
+            l.name.clone().or_else(|| g.name.clone()).unwrap_or_default(),
+            l.email.clone().or_else(|| g.email.clone()).unwrap_or_default(),
+        );
+        let (name, email) = if local { draft.clone() } else { global_identity_fields(&scopes) };
+        let title = format!("Git Config: {}", self.repo_display_name(&repo));
+        let mut form = Form::new(
+            title,
+            FormKind::GitConfig(Box::new(GitConfigForm { repo, scopes, draft, local })),
+            vec![
+                Field::check("Use a local Git config for this repo", local),
+                Field::text("Name", name),
+                Field::text("Email", email),
+            ],
+        )
+        .ok_label("Save");
+        Self::form_changed(&mut form);
+        self.modals.push(Modal::Form(form));
+    }
+
+    /// A registered repo's display name (its alias if set), else its folder name.
+    fn repo_display_name(&self, path: &Path) -> String {
+        self.entries.iter().find(|e| registry::same_path(&e.path, path)).map(|e| e.display_name()).unwrap_or_else(
+            || path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()),
+        )
+    }
+
     /// Follow-up to [`Self::form_changed`] that needs the app (background fetches, caches).
     pub fn after_form_changed(&mut self, form: &mut Form) {
         // Don't fetch on every keystroke of the URL or key: the list loads once those are left
@@ -311,6 +362,9 @@ impl App {
                 form.fields[2].input.set(k);
             }
         }
+        if matches!(form.kind, FormKind::GitConfig(_)) {
+            git_config_changed(form);
+        }
         if let FormKind::AiSettings(ai) = &form.kind {
             // Only show the connection fields the selected provider uses.
             let p = ai.provider;
@@ -355,6 +409,38 @@ impl App {
                 self.config.ai = *ai;
                 self.save_config();
                 self.toast_info(format!("AI provider: {}", crate::ai::describe(&self.config.ai)));
+            }
+            FormKind::GitConfig(gc) => {
+                let GitConfigForm { repo, scopes, .. } = *gc;
+                let l = &scopes.local;
+                let shown = self.repo_display_name(&repo);
+                if form.checked(0) {
+                    let (name, email) = (form.value(1), form.value(2));
+                    if name.is_empty() {
+                        fail!("Enter the name to commit as");
+                    }
+                    if email.is_empty() {
+                        fail!("Enter the email to commit as");
+                    }
+                    if l.name.as_deref() == Some(name.as_str()) && l.email.as_deref() == Some(email.as_str()) {
+                        return None;
+                    }
+                    let mut op = ops::set_local_identity(&repo, &name, &email);
+                    op.label = format!("Commits in {shown} now use {name} <{email}>");
+                    self.run_op(op, repo, After::Nothing);
+                } else {
+                    // Only keys that exist: `--unset` fails on a missing one.
+                    let keys: Vec<&str> = [("user.name", l.name.is_some()), ("user.email", l.email.is_some())]
+                        .into_iter()
+                        .filter_map(|(k, set)| set.then_some(k))
+                        .collect();
+                    if keys.is_empty() {
+                        return None;
+                    }
+                    let mut op = ops::unset_local_identity(&repo, &keys);
+                    op.label = format!("Commits in {shown} now use your global identity");
+                    self.run_op(op, repo, After::Nothing);
+                }
             }
             FormKind::PriorityBranches => {
                 let list: Vec<String> =
@@ -584,6 +670,52 @@ impl App {
     pub fn confirm_accepted(&mut self, action: Action) {
         self.dispatch(action);
     }
+}
+
+/// The Name and Email fields as global mode shows them.
+fn global_identity_fields(scopes: &IdentityScopes) -> (String, String) {
+    let g = &scopes.global;
+    (g.name.clone().unwrap_or_default(), g.email.clone().unwrap_or_default())
+}
+
+/// Keep the Git Config dialog in step with its checkbox: local mode edits the draft, global
+/// mode shows the global identity greyed out.
+fn git_config_changed(form: &mut Form) {
+    let checked = form.checked(0);
+    let typed = (form.fields[1].input.value.clone(), form.fields[2].input.value.clone());
+    let FormKind::GitConfig(gc) = &mut form.kind else { return };
+    if gc.local {
+        gc.draft = typed;
+    }
+    let switched = checked != gc.local;
+    gc.local = checked;
+    let shown = if checked { gc.draft.clone() } else { global_identity_fields(&gc.scopes) };
+    let g = &gc.scopes.global;
+    let missing: Vec<&str> = [("name", g.name.as_deref()), ("email", g.email.as_deref())]
+        .into_iter()
+        .filter_map(|(what, v)| v.is_none_or(str::is_empty).then_some(what))
+        .collect();
+    // Two lines at most: the form shows no more.
+    let hint = if checked {
+        "Saved in this repo's .git/config, shared by its worktrees. Uncheck to use your global identity again."
+            .to_string()
+    } else if missing.is_empty() {
+        "Commits use your global identity (~/.gitconfig). Check the box to commit as someone else in this repo."
+            .to_string()
+    } else {
+        format!(
+            "Your global config has no {}, so commits will fail. Check the box to set one for this repo.",
+            missing.join(" or ")
+        )
+    };
+    if switched {
+        form.fields[1].input.set(shown.0);
+        form.fields[2].input.set(shown.1);
+        form.error = None;
+    }
+    form.set_disabled(1, !checked);
+    form.set_disabled(2, !checked);
+    form.hint = Some(hint);
 }
 
 fn short_rev(r: &str) -> String {

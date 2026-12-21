@@ -1677,6 +1677,91 @@ fn ai_settings_form_swaps_provider_fields() {
     assert_eq!(saved.ai, *ai);
 }
 
+/// A repo-local config value, if set.
+fn local_config(repo: &Path, key: &str) -> Option<String> {
+    let out = cli::run(&GitCmd::new(repo, ["config", "--local", "--get", key])).unwrap();
+    out.success.then(|| out.stdout.trim().to_string())
+}
+
+#[test]
+fn git_config_form_sets_and_clears_the_local_identity() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = staging_harness(t.path());
+    let open = |h: &mut Harness| {
+        h.app.dispatch(crate::app::actions::Action::OpenGitConfig(repo.clone()));
+        h.draw()
+    };
+
+    // setup_repo sets a local identity, so local mode is on with its values.
+    let screen = open(&mut h);
+    assert!(screen.contains("Git Config: pending") && screen.contains("☑ Use a local Git config"), "{screen}");
+    let f = settings_form(&mut h);
+    assert_eq!((f.value(1), f.value(2)), ("T".to_string(), "t@e.com".to_string()));
+    assert!(!f.fields[1].disabled);
+
+    // Empty email is refused.
+    f.fields[2].input.set("");
+    h.key(KeyCode::Enter);
+    assert!(settings_form(&mut h).error.is_some());
+
+    // Type a new name, then save.
+    h.key(KeyCode::Tab);
+    assert_eq!(settings_form(&mut h).focus, 1);
+    h.key(KeyCode::Backspace);
+    for c in "Ada".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    settings_form(&mut h).fields[2].input.set("ada@example.com");
+    h.key(KeyCode::Enter);
+    h.settle();
+    assert!(h.app.modals.iter().all(|m| !matches!(m, Modal::Form(_))));
+    assert_eq!(local_config(&repo, "user.name").as_deref(), Some("Ada"));
+    assert_eq!(local_config(&repo, "user.email").as_deref(), Some("ada@example.com"));
+
+    // Unchecking disables the fields (Tab skips them); checking again restores what was typed.
+    open(&mut h);
+    settings_form(&mut h).fields[1].input.set("Draft");
+    assert_eq!(settings_form(&mut h).focus, 0);
+    h.key(KeyCode::Char(' '));
+    let f = settings_form(&mut h);
+    assert!(!f.checked(0) && f.fields[1].disabled && f.fields[2].disabled);
+    assert_ne!(f.value(1), "Draft");
+    h.key(KeyCode::Tab);
+    assert_eq!(settings_form(&mut h).focus, 0);
+    h.key(KeyCode::Char(' '));
+    let f = settings_form(&mut h);
+    assert_eq!((f.value(1), f.value(2)), ("Draft".to_string(), "ada@example.com".to_string()));
+
+    // Back to global and save: the local identity is removed.
+    h.key(KeyCode::Char(' '));
+    h.key(KeyCode::Enter);
+    h.settle();
+    assert_eq!(local_config(&repo, "user.name"), None);
+    assert_eq!(local_config(&repo, "user.email"), None);
+
+    // Reopened with no local identity: global mode, and saving again runs nothing.
+    open(&mut h);
+    assert!(!settings_form(&mut h).checked(0));
+    h.key(KeyCode::Enter);
+    assert!(h.app.running.is_empty());
+}
+
+#[test]
+fn clicking_an_error_toast_opens_the_full_text_in_the_log() {
+    use crate::ui::hit::Button;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    let long = format!("fatal: something broke {}", "x".repeat(300));
+    h.app.toast_err(long.clone());
+    let screen = h.draw();
+    assert!(screen.contains("L for details"), "{screen}");
+    h.click_hit(Hit::Button(Button::ErrorToast), MouseButton::Left);
+    let Some(Modal::Log(lv)) = h.app.modals.last() else { panic!("log not open") };
+    assert!(lv.lines.iter().any(|l| l.contains(&long)), "{:?}", lv.lines);
+    let screen = h.draw();
+    assert!(screen.contains(" Copy ") && screen.contains("c copies"), "{screen}");
+}
+
 fn settings_form(h: &mut Harness) -> &mut crate::app::modal::Form {
     match h.app.modals.last_mut() {
         Some(Modal::Form(f)) => f,

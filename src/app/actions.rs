@@ -35,6 +35,8 @@ pub enum FormKind {
     /// Choose the AI provider and model. Holds the settings being edited: the model and key
     /// fields show the values of `provider`, and switching provider swaps them.
     AiSettings(Box<crate::config::AiConfig>),
+    /// Choose between the global identity and a repo-local `user.name` / `user.email`.
+    GitConfig(Box<super::forms::GitConfigForm>),
     CloneNew,
     AddExisting,
     Locate(PathBuf),
@@ -135,6 +137,8 @@ pub enum Action {
     /// Put back the message the last generation replaced.
     AiUndo,
     OpenAiSettings,
+    /// Open the Git Config (commit identity) dialog for the repo at this path.
+    OpenGitConfig(PathBuf),
     StageSelected,
     UnstageSelected,
     StageAll,
@@ -300,6 +304,7 @@ impl App {
             Action::AiCancel => self.cancel_ai(),
             Action::AiUndo => self.undo_ai(),
             Action::OpenAiSettings => self.open_ai_settings(),
+            Action::OpenGitConfig(p) => self.open_git_config(p),
             Action::StageSelected => self.stage_selected(true),
             Action::UnstageSelected => self.stage_selected(false),
             Action::StageAll => self.stage_all(true),

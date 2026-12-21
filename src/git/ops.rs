@@ -313,6 +313,22 @@ pub fn commit(cwd: &Path, message: &str, amend: bool) -> Op {
     .writes_index()
 }
 
+// --- identity ---------------------------------------------------------------------------------
+
+/// Commit as `name <email>` in this repo (its `.git/config`, shared by its worktrees).
+pub fn set_local_identity(cwd: &Path, name: &str, email: &str) -> Op {
+    Op::quick(
+        "Set repo identity",
+        vec![g(cwd, &["config", "--local", "user.name", name]), g(cwd, &["config", "--local", "user.email", email])],
+    )
+}
+
+/// Remove the repo's own `keys` (e.g. `user.name`) so the global identity applies. Each key
+/// must exist locally: `--unset` fails on a missing key.
+pub fn unset_local_identity(cwd: &Path, keys: &[&str]) -> Op {
+    Op::quick("Use global identity", keys.iter().map(|k| g(cwd, &["config", "--local", "--unset", k])).collect())
+}
+
 pub fn take_side(cwd: &Path, path: &str, ours: bool) -> Op {
     let side = if ours { "--ours" } else { "--theirs" };
     Op::quick(
