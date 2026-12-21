@@ -365,8 +365,28 @@ impl TextArea {
     pub fn handle_key(&mut self, k: &KeyEvent) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let typing = matches!(k.code, KeyCode::Char(_)) && (!ctrl || k.modifiers.contains(KeyModifiers::ALT));
-        if self.selection().is_some() {
+        let moving = matches!(
+            k.code,
+            KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home | KeyCode::End
+        );
+        // Shift with a cursor move grows the selection from where the cursor was.
+        if moving && k.modifiers.contains(KeyModifiers::SHIFT) {
+            let anchor = self.anchor.unwrap_or((self.row, self.col));
+            let plain = KeyEvent { modifiers: k.modifiers - KeyModifiers::SHIFT, ..*k };
+            self.anchor = None;
+            self.handle_key(&plain);
+            self.anchor = Some(anchor);
+            return true;
+        }
+        if let Some((start, end)) = self.selection() {
             match k.code {
+                // Plain ←/→ end the selection at the side they point to.
+                KeyCode::Left | KeyCode::Right if !ctrl => {
+                    (self.row, self.col) = if k.code == KeyCode::Left { start } else { end };
+                    self.anchor = None;
+                    self.follow_cursor = true;
+                    return true;
+                }
                 // Deleting removes the selection; typing replaces it.
                 KeyCode::Backspace | KeyCode::Delete => {
                     self.delete_selection();
@@ -625,6 +645,42 @@ mod tests {
         assert_eq!(t.text(), "new");
         t.anchor = Some((0, 3));
         assert!(t.selected_text().is_none());
+    }
+
+    #[test]
+    fn shift_arrows_select() {
+        let with = |code, modifiers| KeyEvent { modifiers, ..key(code) };
+        let shift = KeyModifiers::SHIFT;
+        let mut t = TextArea::default();
+        t.set_text("abc def\nxyz");
+        t.row = 0;
+        t.col = 4;
+        // Shift+→ twice, then Shift+← once: one char selected from where it started.
+        t.handle_key(&with(KeyCode::Right, shift));
+        t.handle_key(&with(KeyCode::Right, shift));
+        t.handle_key(&with(KeyCode::Left, shift));
+        assert_eq!(t.selected_text().as_deref(), Some("d"));
+        // Shift+↓ crosses lines; Shift+End runs to the end of that line.
+        t.handle_key(&with(KeyCode::Down, shift));
+        t.handle_key(&with(KeyCode::End, shift));
+        assert_eq!(t.selected_text().as_deref(), Some("def\nxyz"));
+        // Back past the anchor: the selection flips to the other side.
+        t.handle_key(&with(KeyCode::Home, shift));
+        t.handle_key(&with(KeyCode::Up, shift));
+        assert_eq!(t.selected_text().as_deref(), Some("abc "));
+        // Ctrl+Shift+→ selects by word.
+        t.anchor = None;
+        t.handle_key(&with(KeyCode::Right, shift | KeyModifiers::CONTROL));
+        assert_eq!(t.selected_text().as_deref(), Some("abc"));
+        // A plain → ends the selection at its right side; ← at its left.
+        t.handle_key(&key(KeyCode::Right));
+        assert_eq!((t.row, t.col, t.anchor), (0, 3, None));
+        t.handle_key(&with(KeyCode::Home, shift));
+        t.handle_key(&key(KeyCode::Left));
+        assert_eq!((t.row, t.col, t.anchor), (0, 0, None));
+        // Shift+letters still type.
+        t.handle_key(&with(KeyCode::Char('Q'), shift));
+        assert_eq!(t.text(), "Qabc def\nxyz");
     }
 
     #[test]

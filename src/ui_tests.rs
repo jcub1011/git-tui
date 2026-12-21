@@ -2471,3 +2471,32 @@ fn dragging_in_the_commit_message_selects_copies_and_edits() {
     assert_eq!(h.app.last_copy.as_deref(), Some("Sub"));
     assert!(msg(&h).text().starts_with("ject\n"), "{}", msg(&h).text());
 }
+
+#[test]
+fn ctrl_c_copies_a_commit_message_selection_and_otherwise_quits() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    h.key(KeyCode::Char('c'));
+    h.app.view.as_mut().unwrap().message.set_text("Fix the parser");
+    h.draw();
+    // Select "parser" from the keyboard.
+    for _ in 0..6 {
+        h.key_mod(KeyCode::Left, KeyModifiers::SHIFT);
+    }
+    let screen_has_highlight = {
+        let r = h.app.hits.rect_of(Hit::Pane(Pane::Message)).unwrap();
+        h.term.backend().buffer()[(r.x + 8, r.y)].bg == crate::ui::SEL_FOCUSED
+    };
+    assert!(screen_has_highlight);
+    h.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert_eq!(h.app.last_copy.as_deref(), Some("parser"));
+    assert!(!h.app.quit, "Ctrl+C copied instead of quitting");
+    // Ctrl+X cuts it.
+    h.app.last_copy = None;
+    h.key_mod(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert_eq!(h.app.last_copy.as_deref(), Some("parser"));
+    assert_eq!(h.app.view.as_ref().unwrap().message.text(), "Fix the ");
+    // With nothing selected, Ctrl+C quits as always.
+    h.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(h.app.quit);
+}

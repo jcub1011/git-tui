@@ -90,7 +90,15 @@ impl App {
     fn handle_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && k.code == KeyCode::Char('c') {
-            self.quit = true;
+            // Ctrl+C copies a selection in the commit message box; otherwise it quits.
+            let copying = self.modals.is_empty()
+                && self.focus == Pane::Message
+                && self.view.as_ref().is_some_and(|v| v.message.selection().is_some());
+            if copying {
+                self.dispatch(Action::MessageCopy);
+            } else {
+                self.quit = true;
+            }
             return;
         }
         if !self.modals.is_empty() {
@@ -602,6 +610,7 @@ impl App {
             KeyCode::Char('a') if ctrl => self.dispatch(Action::ToggleAmend),
             KeyCode::Char('g') if ctrl => self.dispatch(Action::AiCommitMessage),
             KeyCode::Char('z') if ctrl => self.dispatch(Action::AiUndo),
+            KeyCode::Char('x') if ctrl && !ai_pending => self.dispatch(Action::MessageCut),
             // The box is read-only until the generated message arrives or is canceled.
             _ if ai_pending => {
                 self.ai_busy();

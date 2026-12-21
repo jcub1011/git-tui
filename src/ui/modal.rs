@@ -668,6 +668,7 @@ const HELP: &[(&str, &str)] = &[
     ("f / p / P", "fetch all · pull · push current branch"),
     ("c", "write commit message (Ctrl+S commits, Esc leaves)"),
     ("Ctrl+G / Ctrl+Z", "in the message: generate it with AI (text there is a hint) · restore the previous text"),
+    ("Shift+arrows / drag", "in the message: select (Ctrl+Shift+←/→ by word) · Ctrl+C copies · Ctrl+X cuts"),
     ("z", "maximize / restore the diff"),
     ("F2 / F3", "show/hide Repos · Branches panes"),
     ("F5 / Ctrl+R", "refresh everything"),
