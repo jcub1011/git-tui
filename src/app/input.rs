@@ -9,7 +9,7 @@ use ratatui::crossterm::event::{
 use super::actions::{Action, AliasTarget, FormKind};
 use super::modal::{AzureFocus, AzurePicker, FieldKind, Modal};
 use super::view::{DetailMode, DiffRow, RefRow};
-use super::{App, Drag};
+use super::{App, Drag, TextSel};
 use crate::git::ops;
 use crate::ui::hit::{Button, Column, Hit, ModalHit, Pane, ScrollTarget, Split};
 use crate::workspace::tree::TreeRow;
@@ -24,7 +24,10 @@ impl App {
             self.hover = None;
         }
         match ev {
-            Event::Key(k) if k.kind != KeyEventKind::Release => self.handle_key(k),
+            Event::Key(k) if k.kind != KeyEventKind::Release => {
+                self.text_sel = None;
+                self.handle_key(k)
+            }
             Event::Mouse(m) => self.handle_mouse(m),
             Event::Paste(s) => self.handle_paste(&s),
             _ => {}
@@ -542,6 +545,7 @@ impl App {
             KeyCode::Char(' ') | KeyCode::Char('s') | KeyCode::Enter => self.dispatch(Action::DiffApply),
             KeyCode::Char('u') if d.source == crate::git::read::DiffSource::Staged => self.dispatch(Action::DiffApply),
             KeyCode::Char('d') => self.dispatch(Action::DiffDiscard),
+            KeyCode::Char('y') => self.dispatch(Action::DiffCopy),
             KeyCode::Char('H') => {
                 if let Some(h) = d.cursor_hunk()
                     && let Some(row) = d.rows.iter().position(|r| *r == DiffRow::Hunk(h))
@@ -898,14 +902,40 @@ impl App {
 
     fn handle_mouse(&mut self, m: MouseEvent) {
         let (x, y) = (m.column, m.row);
+        if matches!(
+            m.kind,
+            MouseEventKind::Down(_)
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        ) {
+            self.text_sel = None;
+        }
+        // A click anywhere drops the commit message's selection (a click in it starts a new one),
+        // except in a menu, which may be about to copy it.
+        if m.kind == MouseEventKind::Down(MouseButton::Left)
+            && self.modals.is_empty()
+            && let Some(v) = &mut self.view
+        {
+            v.message.anchor = None;
+        }
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((rect, Hit::Text(area))) = self.hits.at_raw(x, y) {
+                    self.text_sel = Some(TextSel { area, rect, anchor: (x, y), head: (x, y), text: String::new() });
+                }
                 let hit = self.hits.at(x, y).map(|(_, h)| h);
                 let now = Instant::now();
                 let double = matches!((self.last_click, hit), (Some((t, h0)), Some(h1)) if h0 == h1 && now.duration_since(t) < DOUBLE_CLICK);
                 self.last_click = if double { None } else { hit.map(|h| (now, h)) };
                 if let Some(h) = hit {
                     self.left_click(h, x, y, double, m.modifiers);
+                }
+                // After the click, which may have set a drag of its own (none of the hits text
+                // covers do).
+                if self.text_sel.is_some() {
+                    self.drag = Some(Drag::Text);
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
@@ -924,6 +954,12 @@ impl App {
                 if matches!(self.drag, Some(Drag::Split(_) | Drag::Column(_))) {
                     self.save_config();
                 }
+                if self.drag == Some(Drag::Text) {
+                    self.finish_text_select();
+                }
+                if self.drag == Some(Drag::MessageSelect) {
+                    self.finish_message_select();
+                }
                 self.drag = None;
             }
             MouseEventKind::Moved => {
@@ -941,6 +977,28 @@ impl App {
             MouseEventKind::ScrollRight => self.hscroll(8),
             MouseEventKind::ScrollLeft => self.hscroll(-8),
             _ => {}
+        }
+    }
+
+    /// Mouse released after a text drag: copy what was selected, or drop a selection that
+    /// never grew past the clicked cell.
+    fn finish_text_select(&mut self) {
+        let Some(sel) = &self.text_sel else { return };
+        if sel.anchor == sel.head || sel.text.is_empty() {
+            self.text_sel = None;
+            return;
+        }
+        let text = sel.text.clone();
+        self.copy_text(text);
+    }
+
+    /// Mouse released after selecting in the commit message: copy the selection, or drop it
+    /// if the click never moved.
+    fn finish_message_select(&mut self) {
+        let Some(v) = &mut self.view else { return };
+        match v.message.selected_text() {
+            Some(text) => self.copy_text(text),
+            None => v.message.anchor = None,
         }
     }
 
@@ -983,6 +1041,9 @@ impl App {
                         && !v.ai_pending
                     {
                         v.message.click((y - r.y) as usize, (x - r.x) as usize);
+                        // Dragging from here selects.
+                        v.message.anchor = Some((v.message.row, v.message.col));
+                        self.drag = Some(Drag::MessageSelect);
                     }
                 } else {
                     self.set_focus(p);
@@ -1077,7 +1138,7 @@ impl App {
                 }
             }
             Hit::Button(b) => self.button(b, x, y),
-            Hit::Modal(_) | Hit::Backdrop | Hit::Scrollbar(_) => {}
+            Hit::Modal(_) | Hit::Backdrop | Hit::Scrollbar(_) | Hit::Text(_) => {}
         }
     }
 
@@ -1389,6 +1450,17 @@ impl App {
                 }
             }
             Some(Drag::Column(c)) => self.drag_column(c, x),
+            Some(Drag::MessageSelect) => {
+                if let (Some(r), Some(v)) = (self.hits.rect_of(Hit::Pane(Pane::Message)), self.view.as_mut()) {
+                    v.message.drag_to(y as isize - r.y as isize, x.saturating_sub(r.x) as usize);
+                }
+            }
+            Some(Drag::Text) => {
+                if let Some(sel) = &mut self.text_sel {
+                    let r = sel.rect;
+                    sel.head = (x.clamp(r.x, r.x + r.width - 1), y.clamp(r.y, r.y + r.height - 1));
+                }
+            }
             Some(Drag::Scroll { target, grab }) => {
                 if let Some(g) = self.hits.bar(target) {
                     self.set_scroll(target, g.offset_at(y, grab));

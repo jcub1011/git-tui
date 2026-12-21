@@ -14,7 +14,7 @@ use crate::app::App;
 use crate::app::modal::Modal;
 use crate::event::AppEvent;
 use crate::git::cli::{self, GitCmd};
-use crate::ui::hit::Hit;
+use crate::ui::hit::{Hit, Pane};
 
 fn git(dir: &Path, args: &[&str]) {
     let out = cli::run(&GitCmd::new(dir, args.iter().copied())).unwrap();
@@ -498,6 +498,10 @@ fn mouse_drag_resizes_panes_and_selects_diff_lines() {
     mouse(&mut h, MouseEventKind::Up(MouseButton::Left), r2.x + 5, r2.y);
     let sel = h.app.view.as_ref().unwrap().diff.as_ref().unwrap().selection();
     assert_eq!(sel.len(), 3, "{sel:?}");
+    // `y` copies the selected lines' code, without line numbers or +/- markers.
+    assert_eq!(h.app.focus, Pane::Diff);
+    h.key(KeyCode::Char('y'));
+    assert_eq!(h.app.last_copy.as_deref(), Some("A\nB\nC"));
     let screen = h.draw();
     assert!(screen.contains("Stage Lines"), "{screen}");
     h.click_hit(Hit::Button(crate::ui::hit::Button::DiffApplyLines), MouseButton::Left);
@@ -2338,4 +2342,132 @@ fn scrollbars_drag_and_jump() {
         }
         other => panic!("log closed: {other:?}"),
     }
+}
+
+#[test]
+fn dragging_over_the_commit_message_copies_just_the_text() {
+    use crate::ui::hit::TextArea;
+    let t = tempfile::tempdir().unwrap();
+    let mut h = commit_view_harness(t.path(), "Subject line\n\nBody one\nBody two");
+    h.draw();
+    let r = h.app.hits.rect_of(Hit::Text(TextArea::CommitMessage)).unwrap();
+    assert!(r.height >= 4, "{r:?}");
+
+    // Across three rows: the blank row stays, padding doesn't.
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + 3, r.y + 2);
+    // Highlighted while held, not copied yet.
+    let buf = h.term.backend().buffer();
+    assert_eq!(buf[(r.x + 1, r.y)].bg, crate::ui::SEL_FOCUSED);
+    assert!(h.app.last_copy.is_none());
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 3, r.y + 2);
+    assert_eq!(h.app.last_copy.as_deref(), Some("Subject line\n\nBody"));
+    assert_eq!(h.app.focus, Pane::Detail);
+    // The highlight stays until the next key.
+    assert!(h.app.text_sel.is_some());
+    h.key(KeyCode::Char('x'));
+    assert!(h.app.text_sel.is_none());
+
+    // Dragging out of the message stays in it: nothing from the details below.
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y + 2);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + 60, r.y + r.height + 3);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 60, r.y + r.height + 3);
+    assert_eq!(h.app.last_copy.as_deref(), Some("Body one\nBody two"));
+
+    // A plain click copies nothing.
+    h.app.last_copy = None;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 2, r.y);
+    assert!(h.app.last_copy.is_none());
+    assert!(h.app.text_sel.is_none());
+
+    // The details are selectable too, from the author line down to the id line.
+    let d = h.app.hits.rect_of(Hit::Text(TextArea::CommitDetails)).unwrap();
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), d.x, d.y + 1);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), d.x + d.width - 1, d.y + d.height - 1);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), d.x + d.width - 1, d.y + d.height - 1);
+    let copied = h.app.last_copy.clone().unwrap();
+    assert!(copied.contains('@') && copied.contains("root commit"), "{copied}");
+    assert!(!copied.contains('─') && !copied.contains('│'), "{copied}");
+}
+
+#[test]
+fn dragging_in_the_log_copies_without_the_frame() {
+    use crate::ui::hit::{Button, TextArea};
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    h.app.toast_err("fatal: something broke");
+    h.draw();
+    h.click_hit(Hit::Button(Button::ErrorToast), MouseButton::Left);
+    h.draw();
+    let r = h.app.hits.rect_of(Hit::Text(TextArea::Log)).unwrap();
+    let Some(Modal::Log(lv)) = h.app.modals.last() else { panic!("log not open") };
+    let first = lv.lines[0].clone();
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + r.width + 5, r.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + r.width + 5, r.y);
+    let copied = h.app.last_copy.clone().unwrap();
+    assert!(!copied.is_empty() && first.starts_with(&copied), "{copied:?} vs {first:?}");
+    // Still open: selecting doesn't dismiss the modal.
+    assert!(matches!(h.app.modals.last(), Some(Modal::Log(_))));
+}
+
+#[test]
+fn dragging_in_the_commit_message_selects_copies_and_edits() {
+    use crate::ui::hit::ModalHit;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    let words: Vec<String> = (0..40).map(|i| format!("w{i:02}")).collect();
+    let body = words.join(" ");
+    h.key(KeyCode::Char('c'));
+    h.app.view.as_mut().unwrap().message.set_text(&format!("Subject\n\n{body}"));
+    h.draw();
+    let r = h.app.hits.rect_of(Hit::Pane(Pane::Message)).unwrap();
+    let msg = |h: &Harness| h.app.view.as_ref().unwrap().message.clone();
+    for _ in 0..10 {
+        mouse_at(&mut h, MouseEventKind::ScrollUp, r.x + 1, r.y + 1);
+    }
+    assert_eq!(msg(&h).scroll, 0);
+
+    // Across the subject, the blank line and into the body: the text's own line breaks.
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + 3, r.y + 2);
+    assert_eq!(h.term.backend().buffer()[(r.x + 1, r.y)].bg, crate::ui::SEL_FOCUSED);
+    assert!(h.app.last_copy.is_none(), "copied on release");
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 3, r.y + 2);
+    assert_eq!(h.app.last_copy.as_deref(), Some("Subject\n\nw00"));
+
+    // Across a soft wrap: no line break is added where the box wrapped.
+    assert!(msg(&h).visual_rows()[3].line == 2, "the body wraps onto a fourth row");
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y + 2);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + 3, r.y + 3);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 3, r.y + 3);
+    let copied = h.app.last_copy.clone().unwrap();
+    assert!(copied.len() > 3 && !copied.contains('\n') && body.starts_with(&copied), "{copied:?}");
+
+    // Typing replaces the selection.
+    h.key(KeyCode::Char('X'));
+    let m = msg(&h);
+    assert_eq!(m.text(), format!("Subject\n\nX{}", &body[copied.len()..]));
+    assert!(m.anchor.is_none());
+
+    // A plain click only moves the cursor.
+    h.app.last_copy = None;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x + 2, r.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 2, r.y);
+    assert!(h.app.last_copy.is_none());
+    assert_eq!((msg(&h).row, msg(&h).col, msg(&h).anchor), (0, 2, None));
+
+    // Cut from the context menu.
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), r.x, r.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), r.x + 3, r.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), r.x + 3, r.y);
+    h.app.last_copy = None;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Right), r.x + 1, r.y);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Right), r.x + 1, r.y);
+    let Some(Modal::Menu(menu)) = h.app.modals.last() else { panic!("no menu") };
+    let cut = menu.items.iter().position(|i| i.label == "Cut").expect("Cut in the menu");
+    h.click_hit(Hit::Modal(ModalHit::Item(cut)), MouseButton::Left);
+    assert_eq!(h.app.last_copy.as_deref(), Some("Sub"));
+    assert!(msg(&h).text().starts_with("ject\n"), "{}", msg(&h).text());
 }

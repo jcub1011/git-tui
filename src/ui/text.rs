@@ -189,11 +189,13 @@ pub struct TextArea {
     /// Keep the cursor in view when drawing. Set by edits and cursor moves; cleared by
     /// [`TextArea::scroll_by`] so wheel scrolling can move away from the cursor.
     pub follow_cursor: bool,
+    /// The other end of a mouse selection, as `(line, col)`; the cursor is the end that moves.
+    pub anchor: Option<(usize, usize)>,
 }
 
 impl Default for TextArea {
     fn default() -> Self {
-        Self { lines: vec![String::new()], row: 0, col: 0, scroll: 0, wrap_width: 0, follow_cursor: true }
+        Self { lines: vec![String::new()], row: 0, col: 0, scroll: 0, wrap_width: 0, follow_cursor: true, anchor: None }
     }
 }
 
@@ -262,6 +264,7 @@ impl TextArea {
         self.col = char_len(&self.lines[self.row]);
         self.scroll = 0;
         self.follow_cursor = true;
+        self.anchor = None;
     }
 
     pub fn clear(&mut self) {
@@ -270,6 +273,7 @@ impl TextArea {
 
     pub fn insert_str(&mut self, s: &str) {
         self.follow_cursor = true;
+        self.delete_selection();
         for (i, part) in s.split('\n').enumerate() {
             if i > 0 {
                 self.newline();
@@ -291,8 +295,93 @@ impl TextArea {
         self.col = 0;
     }
 
+    /// Remove the line break before the cursor's line, joining it onto the previous one.
+    fn join_previous(&mut self) {
+        if self.row > 0 {
+            let cur = self.lines.remove(self.row);
+            self.row -= 1;
+            self.col = char_len(&self.lines[self.row]);
+            self.lines[self.row].push_str(&cur);
+        }
+    }
+
+    /// The selected range, start before end, if it is not empty.
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let a = self.anchor?;
+        let c = (self.row, self.col);
+        (a != c).then(|| if a < c { (a, c) } else { (c, a) })
+    }
+
+    /// Whether the char at (`line`, `col`) is selected; `col` at the line's end stands for its
+    /// line break.
+    pub fn is_selected(&self, line: usize, col: usize) -> bool {
+        self.selection().is_some_and(|(a, b)| (line, col) >= a && (line, col) < b)
+    }
+
+    /// The selected text, with the text's own line breaks.
+    pub fn selected_text(&self) -> Option<String> {
+        let ((l0, c0), (l1, c1)) = self.selection()?;
+        let mut out = String::new();
+        for (l, line) in self.lines.iter().enumerate().take(l1 + 1).skip(l0) {
+            let from = if l == l0 { c0 } else { 0 };
+            let to = if l == l1 { c1 } else { char_len(line) };
+            out.push_str(&line[byte_idx(line, from)..byte_idx(line, to)]);
+            if l < l1 {
+                out.push('\n');
+            }
+        }
+        Some(out)
+    }
+
+    /// Remove the selected text, leaving the cursor where it started. Returns whether there was
+    /// any. The selection is dropped either way.
+    pub fn delete_selection(&mut self) -> bool {
+        let sel = self.selection();
+        self.anchor = None;
+        let Some(((l0, c0), (l1, c1))) = sel else { return false };
+        let tail = {
+            let last = &self.lines[l1];
+            last[byte_idx(last, c1)..].to_string()
+        };
+        let first = &mut self.lines[l0];
+        first.truncate(byte_idx(first, c0));
+        first.push_str(&tail);
+        self.lines.drain(l0 + 1..=l1);
+        self.row = l0;
+        self.col = c0;
+        self.follow_cursor = true;
+        true
+    }
+
+    /// Move the cursor (the selection's moving end) to a dragged-to position, relative to the
+    /// visible area; rows above or below it scroll the text.
+    pub fn drag_to(&mut self, vis_row: isize, vis_col: usize) {
+        let rows = self.visual_rows();
+        let i = (self.scroll as isize + vis_row).clamp(0, rows.len() as isize - 1) as usize;
+        self.place(&rows, i, vis_col);
+        self.follow_cursor = true;
+    }
+
     pub fn handle_key(&mut self, k: &KeyEvent) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let typing = matches!(k.code, KeyCode::Char(_)) && (!ctrl || k.modifiers.contains(KeyModifiers::ALT));
+        if self.selection().is_some() {
+            match k.code {
+                // Deleting removes the selection; typing replaces it.
+                KeyCode::Backspace | KeyCode::Delete => {
+                    self.delete_selection();
+                    return true;
+                }
+                KeyCode::Enter => {
+                    self.delete_selection();
+                }
+                _ if typing => {
+                    self.delete_selection();
+                }
+                _ => {}
+            }
+        }
+        self.anchor = None;
         match k.code {
             KeyCode::Enter => self.newline(),
             KeyCode::Char(c) if !ctrl || k.modifiers.contains(KeyModifiers::ALT) => {
@@ -301,6 +390,8 @@ impl TextArea {
                 line.insert(b, c);
                 self.col += 1;
             }
+            // At the start of a line it removes the line break, like a plain Backspace.
+            KeyCode::Backspace if ctrl && self.col == 0 => self.join_previous(),
             KeyCode::Backspace if ctrl => {
                 let line = &mut self.lines[self.row];
                 let to = word_left(line, self.col);
@@ -315,11 +406,8 @@ impl TextArea {
                     let b = byte_idx(line, self.col);
                     line.replace_range(a..b, "");
                     self.col -= 1;
-                } else if self.row > 0 {
-                    let cur = self.lines.remove(self.row);
-                    self.row -= 1;
-                    self.col = char_len(&self.lines[self.row]);
-                    self.lines[self.row].push_str(&cur);
+                } else {
+                    self.join_previous();
                 }
             }
             KeyCode::Delete => {
@@ -334,8 +422,11 @@ impl TextArea {
                     self.lines[self.row].push_str(&next);
                 }
             }
-            KeyCode::Left if ctrl => self.col = word_left(&self.lines[self.row], self.col),
-            KeyCode::Right if ctrl => self.col = word_right(&self.lines[self.row], self.col),
+            // Word moves step over a line break like a single character.
+            KeyCode::Left if ctrl && self.col > 0 => self.col = word_left(&self.lines[self.row], self.col),
+            KeyCode::Right if ctrl && self.col < char_len(&self.lines[self.row]) => {
+                self.col = word_right(&self.lines[self.row], self.col)
+            }
             KeyCode::Left => {
                 if self.col > 0 {
                     self.col -= 1;
@@ -498,6 +589,78 @@ mod tests {
         t.handle_key(&key(KeyCode::Backspace));
         assert_eq!(t.text(), "hélloworld");
         assert_eq!(t.col, 5);
+    }
+
+    #[test]
+    fn selection_copies_deletes_and_is_replaced_by_typing() {
+        let mut t = TextArea { wrap_width: 6, ..Default::default() };
+        t.set_text("abc def ghi\nxyz");
+        // Select from "def" across the soft wrap and the line break into "xyz".
+        t.anchor = Some((0, 4));
+        t.row = 1;
+        t.col = 2;
+        assert_eq!(t.selected_text().as_deref(), Some("def ghi\nxy"));
+        assert!(t.is_selected(0, 11), "the line break is selected");
+        assert!(!t.is_selected(1, 2));
+        t.handle_key(&key(KeyCode::Char('Q')));
+        assert_eq!(t.text(), "abc Qz");
+        assert_eq!((t.row, t.col, t.anchor), (0, 5, None));
+
+        // Backspace deletes the selection only; selecting backwards works the same.
+        t.anchor = Some((0, 5));
+        t.col = 1;
+        t.handle_key(&key(KeyCode::Backspace));
+        assert_eq!(t.text(), "az");
+        assert_eq!(t.col, 1);
+
+        // A cursor move drops the selection and keeps the text.
+        t.anchor = Some((0, 0));
+        t.handle_key(&key(KeyCode::Right));
+        assert_eq!((t.text().as_str(), t.anchor), ("az", None));
+
+        // Pasting replaces it too; an empty selection is no selection.
+        t.anchor = Some((0, 0));
+        t.col = 3;
+        t.insert_str("new");
+        assert_eq!(t.text(), "new");
+        t.anchor = Some((0, 3));
+        assert!(t.selected_text().is_none());
+    }
+
+    #[test]
+    fn word_keys_cross_line_breaks() {
+        let ctrl = |code| KeyEvent { modifiers: KeyModifiers::CONTROL, ..key(code) };
+        let mut t = TextArea::default();
+        t.set_text("subject\n\nbody one\nbody two");
+        // Word by word through every line break, without plain Backspaces in between.
+        for want in [
+            "subject\n\nbody one\nbody ",
+            "subject\n\nbody one\n",
+            "subject\n\nbody one",
+            "subject\n\nbody ",
+            "subject\n\n",
+            "subject\n",
+            "subject",
+            "",
+        ] {
+            t.handle_key(&ctrl(KeyCode::Backspace));
+            assert_eq!(t.text(), want);
+        }
+        t.handle_key(&ctrl(KeyCode::Backspace));
+        assert_eq!(t.text(), "");
+
+        t.set_text("ab cd\nef");
+        t.row = 1;
+        t.col = 0;
+        t.handle_key(&ctrl(KeyCode::Left));
+        assert_eq!((t.row, t.col), (0, 5));
+        t.handle_key(&ctrl(KeyCode::Left));
+        assert_eq!((t.row, t.col), (0, 3));
+        t.col = 5;
+        t.handle_key(&ctrl(KeyCode::Right));
+        assert_eq!((t.row, t.col), (1, 0));
+        t.handle_key(&ctrl(KeyCode::Right));
+        assert_eq!((t.row, t.col), (1, 2));
     }
 
     #[test]

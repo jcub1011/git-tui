@@ -73,7 +73,7 @@ impl App {
             Hit::RefRow(i) => self.ref_tooltip(i),
             Hit::DetailRow(i) => self.detail_tooltip(i),
             Hit::Modal(m) => self.modal_tooltip(m),
-            Hit::Pane(_) | Hit::DiffRow(_) | Hit::Backdrop => None,
+            Hit::Pane(_) | Hit::DiffRow(_) | Hit::Backdrop | Hit::Text(_) => None,
         }
     }
 

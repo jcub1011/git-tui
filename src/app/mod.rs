@@ -70,6 +70,44 @@ pub enum Drag {
         target: crate::ui::hit::ScrollTarget,
         grab: u16,
     },
+    /// Drag-selecting plain text (see [`TextSel`]).
+    Text,
+    /// Drag-selecting in the commit message editor.
+    MessageSelect,
+}
+
+/// A drag selection of plain text, in screen cells. It runs like a terminal's: from the anchor
+/// to the end of its row, whole rows between, and the head's row up to the head, all clipped
+/// to `rect`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSel {
+    pub area: crate::ui::hit::TextArea,
+    /// The text region the selection started in, as drawn then; the selection ends if the
+    /// region is no longer drawn there.
+    pub rect: Rect,
+    pub anchor: (u16, u16),
+    pub head: (u16, u16),
+    /// The selected text, read from the last drawn frame.
+    pub text: String,
+}
+
+impl TextSel {
+    /// The selected column span of each row, top to bottom: `(y, x0, x1)` with `x1` exclusive.
+    pub fn spans(&self) -> Vec<(u16, u16, u16)> {
+        let (a, b) = if (self.anchor.1, self.anchor.0) <= (self.head.1, self.head.0) {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        };
+        let (left, right) = (self.rect.x, self.rect.x + self.rect.width);
+        (a.1..=b.1)
+            .map(|y| {
+                let x0 = if y == a.1 { a.0 } else { left };
+                let x1 = if y == b.1 { b.0 + 1 } else { right };
+                (y, x0, x1.min(right))
+            })
+            .collect()
+    }
 }
 
 /// Rectangles from the last draw, used for splitter math.
@@ -121,6 +159,7 @@ pub struct App {
     pub hits: HitMap,
     pub areas: Areas,
     pub drag: Option<Drag>,
+    pub text_sel: Option<TextSel>,
     pub last_click: Option<(Instant, Hit)>,
 
     pub running: HashMap<u64, RunningOp>,
@@ -137,7 +176,11 @@ pub struct App {
     /// repaints everything and turns mouse capture and bracketed paste back on.
     pub redraw_all: bool,
     /// Opened on first copy (see [`App::copy_text`]).
+    #[cfg_attr(test, allow(dead_code))]
     clipboard: Option<arboard::Clipboard>,
+    /// What the last copy put on the clipboard (tests copy here instead).
+    #[cfg(test)]
+    pub last_copy: Option<String>,
     /// The native folder picker is open (it runs on its own thread).
     pub picker_open: bool,
     /// What the mouse is resting on, for tooltips.
@@ -176,6 +219,7 @@ impl App {
             hits: HitMap::default(),
             areas: Areas::default(),
             drag: None,
+            text_sel: None,
             last_click: None,
             running: HashMap::new(),
             next_op: 0,
@@ -188,6 +232,8 @@ impl App {
             quit: false,
             redraw_all: false,
             clipboard: None,
+            #[cfg(test)]
+            last_copy: None,
             picker_open: false,
             hover: None,
             azure_cache: HashMap::new(),
@@ -238,6 +284,12 @@ impl App {
     /// Put `text` on the system clipboard and say so.
     pub fn copy_text(&mut self, text: String) {
         let lines = text.lines().count();
+        #[cfg(test)]
+        let res: Result<(), arboard::Error> = {
+            self.last_copy = Some(text);
+            Ok(())
+        };
+        #[cfg(not(test))]
         // Kept for the app's lifetime: on Linux the clipboard empties when its owner is dropped.
         let res = match &mut self.clipboard {
             Some(c) => c.set_text(text),

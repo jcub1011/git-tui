@@ -377,7 +377,37 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     }
     status::draw(app, f, status_area);
     modal::draw(app, f, area);
+    draw_text_selection(app, f);
     draw_tooltip(app, f, area);
+}
+
+/// Highlight the text selection and read its text from the frame. The selection is dropped
+/// once its region is no longer drawn where it was, or something now covers it.
+fn draw_text_selection(app: &mut App, f: &mut Frame) {
+    let Some(sel) = &mut app.text_sel else { return };
+    if app.hits.at_raw(sel.anchor.0, sel.anchor.1) != Some((sel.rect, Hit::Text(sel.area))) {
+        app.text_sel = None;
+        return;
+    }
+    let buf = f.buffer_mut();
+    let mut rows = Vec::new();
+    for (y, x0, x1) in sel.spans() {
+        let mut row = String::new();
+        let mut x = x0;
+        while x < x1 {
+            let cell = &mut buf[(x, y)];
+            let sym = cell.symbol();
+            row.push_str(sym);
+            // A wide character's trailing cells are blanks the character covers.
+            let w = sym.width().max(1) as u16;
+            for cx in x..(x + w).min(x1) {
+                buf[(cx, y)].set_bg(SEL_FOCUSED);
+            }
+            x += w;
+        }
+        rows.push(row.trim_end().to_string());
+    }
+    sel.text = rows.join("\n");
 }
 
 /// Wrap at spaces where possible; words longer than a line (paths, URLs) are split.

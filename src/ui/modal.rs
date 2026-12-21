@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::hit::{Hit, ModalHit};
+use super::hit::{Hit, ModalHit, TextArea};
 use super::{ACCENT, DIM, Emphasis, SEL_FOCUSED, SURFACE, action_style, fit};
 use crate::app::App;
 use crate::app::modal::{AzureFocus, AzurePicker, FieldKind, Modal};
@@ -380,10 +380,9 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect, lv: &mut crate::app::modal
             Line::from(Span::styled(l.clone(), st))
         })
         .collect();
-    f.render_widget(
-        Paragraph::new(lines),
-        Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), height: h as u16, ..inner },
-    );
+    let text = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), height: h as u16, ..inner };
+    f.render_widget(Paragraph::new(lines), text);
+    app.hits.add(text, Hit::Text(TextArea::Log));
     let by = inner.y + inner.height.saturating_sub(1);
     let hint = if lv.done.is_none() {
         "c copies · Esc hides this window; the command keeps running"
@@ -710,11 +709,13 @@ const HELP: &[(&str, &str)] = &[
     ("j / k", "move · Shift+↑/↓ or v select lines · drag with the mouse"),
     ("Space / s", "stage (or unstage) the selected lines, or the hunk on a header"),
     ("H / d", "stage whole hunk · discard selected lines"),
+    ("y", "copy the selected lines' code (no line numbers or +/-), or the hunk on a header"),
     ("[ / ]", "previous / next hunk · ←/→ scroll · w ignore whitespace"),
     ("Esc", "clear selection, then close the diff"),
     ("", ""),
     ("", "MOUSE"),
     ("click / double-click", "select / default action (open, check out, stage)"),
+    ("drag over text", "select and copy (commit view, log, help, and the commit box, where typing replaces it)"),
     ("right-click", "context menu everywhere"),
     ("wheel", "scroll the pane under the pointer"),
     ("drag borders", "resize panes"),
@@ -749,4 +750,5 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect, offset: &mut usize) {
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+    app.hits.add(inner, Hit::Text(TextArea::Help));
 }

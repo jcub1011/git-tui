@@ -60,6 +60,11 @@ impl App {
         if v.message_backup.is_some() {
             items.push(MenuItem::new("Restore Previous Message", Action::AiUndo));
         }
+        if !v.ai_pending && v.message.selection().is_some() {
+            items.push(MenuItem::sep());
+            items.push(MenuItem::new("Cut", Action::MessageCut));
+            items.push(MenuItem::new("Copy", Action::MessageCopy));
+        }
         items.push(MenuItem::sep());
         items.push(MenuItem::new("Git Config…", Action::OpenGitConfig(v.path.clone())));
         items.push(MenuItem::new("AI Settings…", Action::OpenAiSettings));
@@ -738,13 +743,7 @@ impl App {
         let Some(d) = &v.diff else { return };
         let mut items = Vec::new();
         if d.is_stageable() {
-            let what = if d.anchor.is_some() {
-                "Lines"
-            } else if matches!(d.rows.get(d.list.sel), Some(super::view::DiffRow::Hunk(_))) {
-                "Hunk"
-            } else {
-                "Line"
-            };
+            let what = d.copy_what();
             match d.source {
                 DiffSource::Unstaged => {
                     items.push(MenuItem::new(format!("Stage {what}"), Action::DiffApply));
@@ -755,6 +754,10 @@ impl App {
                 DiffSource::Staged => items.push(MenuItem::new(format!("Unstage {what}"), Action::DiffApply)),
                 DiffSource::Commit(_) => {}
             }
+            items.push(MenuItem::sep());
+        }
+        if d.diff.as_ref().is_some_and(|f| !f.binary) {
+            items.push(MenuItem::new(format!("Copy {}", d.copy_what()), Action::DiffCopy));
             items.push(MenuItem::sep());
         }
         items.push(MenuItem::new("Close Diff", Action::DiffClose));

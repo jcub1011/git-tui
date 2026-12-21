@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::hit::{Button, Hit, Pane, Split};
+use super::hit::{Button, Hit, Pane, Split, TextArea};
 use super::repos::render_row;
 use super::{
     ACCENT, ADD, AUTHOR, BODY, CONFLICT, DEL_BG, Divider, Emphasis, FAINT, INK, MOD, MUTED, RANGE_BG, RULE, SHA, WHEN,
@@ -232,6 +232,8 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
         );
     }
     app.areas.commit_msg = msg_area;
+    let msg_text = Rect { width: msg_area.width - u16::from(overflow && msg_area.width > 1), ..msg_area };
+    app.hits.add(msg_text, Hit::Text(TextArea::CommitMessage));
 
     let bottom = area.y + area.height;
     let mut y = area.y + msg_h as u16;
@@ -243,6 +245,9 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
         f.render_widget(Paragraph::new(line).wrap(Wrap { trim: false }), Rect { y, height: h, ..area });
         y += h;
     }
+    // One region for all the detail lines, so a selection can span them.
+    let details_top = area.y + msg_h as u16;
+    app.hits.add(Rect { y: details_top, height: y - details_top, ..area }, Hit::Text(TextArea::CommitDetails));
 
     // The rule above the file list resizes it.
     if y < bottom {
@@ -445,6 +450,32 @@ fn draw_selection_bar(f: &mut Frame, hits: &mut crate::ui::hit::HitMap, v: &crat
     draw_spans(f, hits, bar.x, bar.y, bar.x + bar.width, &parts);
 }
 
+/// Shade the editor's selected chars, and a cell after a row's text where its line break is
+/// selected.
+fn highlight_selection(f: &mut Frame, ta: &crate::ui::text::TextArea, area: Rect) {
+    let rows = ta.visual_rows();
+    let buf = f.buffer_mut();
+    let right = area.x + area.width;
+    for (vis, i) in (ta.scroll..rows.len()).take(area.height as usize).enumerate() {
+        let r = rows[i];
+        let y = area.y + vis as u16;
+        let mut x = area.x;
+        for (k, c) in ta.lines[r.line].chars().skip(r.start).take(r.end - r.start).enumerate() {
+            let w = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) as u16;
+            if ta.is_selected(r.line, r.start + k) {
+                for cx in x..(x + w).min(right) {
+                    buf[(cx, y)].set_bg(super::SEL_FOCUSED);
+                }
+            }
+            x += w;
+        }
+        let ends_line = rows.get(i + 1).is_none_or(|n| n.line != r.line);
+        if ends_line && x < right && ta.is_selected(r.line, r.end) {
+            buf[(x, y)].set_bg(super::SEL_FOCUSED);
+        }
+    }
+}
+
 fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Message;
     let spin = super::spin_frame(app.spinner);
@@ -541,6 +572,9 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
             })
             .collect();
         f.render_widget(Paragraph::new(lines), text_area);
+        if ta.selection().is_some() {
+            highlight_selection(f, ta, text_area);
+        }
     }
     // No cursor while it is scrolled out of view.
     if focused && !ai_pending && ta.cursor_in_view(text_area.height as usize) {

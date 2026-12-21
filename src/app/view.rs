@@ -264,6 +264,37 @@ impl DiffView {
         out
     }
 
+    /// What a copy takes: the selected range, the line under the cursor, or (on a hunk
+    /// header) the whole hunk.
+    pub fn copy_what(&self) -> &'static str {
+        if self.anchor.is_some() {
+            "Lines"
+        } else if matches!(self.rows.get(self.list.sel), Some(DiffRow::Hunk(_))) {
+            "Hunk"
+        } else {
+            "Line"
+        }
+    }
+
+    /// The code of the lines a copy takes (see [`DiffView::copy_what`]), without line numbers,
+    /// `+`/`-` markers or hunk headers.
+    pub fn selected_text(&self) -> String {
+        let Some(diff) = &self.diff else { return String::new() };
+        let (a, b) = match self.anchor {
+            Some(a) => (a.min(self.list.sel), a.max(self.list.sel)),
+            None => (self.list.sel, self.list.sel),
+        };
+        let mut lines = Vec::new();
+        for r in self.rows.iter().take(b + 1).skip(a) {
+            match *r {
+                DiffRow::Line(h, l) => lines.push(&diff.hunks[h].lines[l]),
+                DiffRow::Hunk(h) if self.anchor.is_none() => lines.extend(&diff.hunks[h].lines),
+                DiffRow::Hunk(_) => {}
+            }
+        }
+        lines.iter().filter(|l| l.origin != '\\').map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n")
+    }
+
     pub fn in_selection(&self, row: usize) -> bool {
         match self.anchor {
             Some(a) => row >= a.min(self.list.sel) && row <= a.max(self.list.sel),

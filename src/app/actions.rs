@@ -127,6 +127,8 @@ pub enum Action {
 
     DiffApply,
     DiffDiscard,
+    /// Copy the code of the selected diff lines.
+    DiffCopy,
     DiffClose,
     Commit,
     ToggleAmend,
@@ -136,6 +138,9 @@ pub enum Action {
     AiCancel,
     /// Put back the message the last generation replaced.
     AiUndo,
+    /// Copy, or cut, the commit message's selected text.
+    MessageCopy,
+    MessageCut,
     OpenAiSettings,
     /// Open the Git Config (commit identity) dialog for the repo at this path.
     OpenGitConfig(PathBuf),
@@ -295,6 +300,16 @@ impl App {
 
             Action::DiffApply => self.diff_apply(false),
             Action::DiffDiscard => self.diff_apply(true),
+            Action::DiffCopy => {
+                if let Some(d) = self.view.as_ref().and_then(|v| v.diff.as_ref()) {
+                    let text = d.selected_text();
+                    if text.is_empty() {
+                        self.toast_info("Nothing to copy");
+                    } else {
+                        self.copy_text(text);
+                    }
+                }
+            }
             Action::DiffClose => {
                 if let Some(v) = &mut self.view {
                     v.diff = None;
@@ -309,6 +324,16 @@ impl App {
             Action::AiCommitMessage => self.generate_commit_message(),
             Action::AiCancel => self.cancel_ai(),
             Action::AiUndo => self.undo_ai(),
+            Action::MessageCopy | Action::MessageCut => {
+                let cut = matches!(action, Action::MessageCut);
+                let Some(v) = &mut self.view else { return };
+                let Some(text) = v.message.selected_text() else { return };
+                if cut {
+                    v.message.delete_selection();
+                    v.message_backup = None;
+                }
+                self.copy_text(text);
+            }
             Action::OpenAiSettings => self.open_ai_settings(),
             Action::OpenGitConfig(p) => self.open_git_config(p),
             Action::StageSelected => self.stage_selected(true),

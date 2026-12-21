@@ -152,6 +152,40 @@ pub enum Hit {
     Modal(ModalHit),
     /// Outside every modal while one is open.
     Backdrop,
+    /// Plain text that can be drag-selected and copied. Registered over content cells only,
+    /// on top of the hit it stands in for (see [`TextArea::fallback`]).
+    Text(TextArea),
+}
+
+/// A region of plain, selectable text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextArea {
+    /// The message of the commit shown in the commit view.
+    CommitMessage,
+    /// The author, date and id lines of the commit view.
+    CommitDetails,
+    Log,
+    Help,
+}
+
+impl TextArea {
+    /// The hit this text covers, for everything but text selection.
+    pub fn fallback(self) -> Hit {
+        match self {
+            TextArea::CommitMessage | TextArea::CommitDetails => Hit::Pane(Pane::Detail),
+            TextArea::Log | TextArea::Help => Hit::Modal(ModalHit::Body),
+        }
+    }
+}
+
+impl Hit {
+    /// `Text` resolved to the hit it covers; anything else unchanged.
+    pub fn base(self) -> Hit {
+        match self {
+            Hit::Text(t) => t.fallback(),
+            h => h,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -194,7 +228,13 @@ impl HitMap {
         }
     }
 
+    /// The top-most hit under a point, with selectable text resolved to the hit it covers.
     pub fn at(&self, x: u16, y: u16) -> Option<(Rect, Hit)> {
+        self.at_raw(x, y).map(|(r, h)| (r, h.base()))
+    }
+
+    /// The top-most hit under a point, `Text` included.
+    pub fn at_raw(&self, x: u16, y: u16) -> Option<(Rect, Hit)> {
         let p = Position { x, y };
         self.regions.iter().rev().find(|(r, _)| r.contains(p)).copied()
     }
