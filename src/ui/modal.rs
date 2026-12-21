@@ -111,8 +111,8 @@ fn draw_menu(f: &mut Frame, app: &mut App, area: Rect, menu: &mut crate::app::mo
 }
 
 fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::modal::Form, top: bool) {
-    let field_rows: u16 = form.fields.iter().map(|fl| if fl.kind == FieldKind::Check { 1 } else { 2 }).sum::<u16>()
-        + form.fields.len() as u16;
+    let visible = form.fields.iter().filter(|fl| !fl.hidden);
+    let field_rows: u16 = visible.map(|fl| if fl.kind == FieldKind::Check { 2 } else { 3 }).sum::<u16>();
     let extra = u16::from(form.hint.is_some()) * 2 + u16::from(form.error.is_some()) * 2;
     let r = centered(area, 76, field_rows + extra + 4);
     f.render_widget(Clear, r);
@@ -123,7 +123,12 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
 
     let mut y = inner.y;
     let bottom = inner.y + inner.height;
+    // Where the open dropdown's field input sits, to draw the list over everything after it.
+    let mut dropdown_anchor: Option<Rect> = None;
     for (i, field) in form.fields.iter().enumerate() {
+        if field.hidden {
+            continue;
+        }
         if y >= bottom.saturating_sub(1) {
             break;
         }
@@ -150,7 +155,10 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
                     let w = label.width() as u16;
                     (Rect { x: (lr.x + lr.width).saturating_sub(w), y, width: w, height: 1 }, label)
                 });
-                let ir = Rect { x: inner.x + 1, y: y + 1, width: inner.width.saturating_sub(2), height: 1 };
+                let full = Rect { x: inner.x + 1, y: y + 1, width: inner.width.saturating_sub(2), height: 1 };
+                let combo = field.kind == FieldKind::Combo;
+                // A combo field keeps its last three cells for the ▾ button.
+                let ir = if combo { Rect { width: full.width.saturating_sub(3), ..full } } else { full };
                 let (text, cur) = field.input.view(ir.width.saturating_sub(1) as usize);
                 let bg = if focused { super::CHIP_BG } else { super::SEL_UNFOCUSED };
                 f.render_widget(Paragraph::new(text).style(Style::default().bg(bg)), ir);
@@ -158,6 +166,16 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
                     f.set_cursor_position(Position { x: ir.x + cur as u16, y: ir.y });
                 }
                 app.hits.add(Rect { height: 2, ..lr }, Hit::Modal(ModalHit::Field(i)));
+                if combo {
+                    let open = form.dropdown.is_some_and(|d| d.field == i);
+                    let tr = Rect { x: ir.x + ir.width, y: ir.y, width: 3, height: 1 };
+                    let st = if open { action_style(Emphasis::Tinted(ACCENT)) } else { action_style(Emphasis::Normal) };
+                    f.render_widget(Paragraph::new(Span::styled(if open { " ▴ " } else { " ▾ " }, st)), tr);
+                    app.hits.add(tr, Hit::Modal(ModalHit::DropToggle(i)));
+                    if open {
+                        dropdown_anchor = Some(full);
+                    }
+                }
                 if let Some((br, label)) = browse {
                     f.render_widget(Paragraph::new(Span::styled(label, action_style(Emphasis::Normal))), br);
                     app.hits.add(br, Hit::Modal(ModalHit::Browse(i)));
@@ -202,6 +220,53 @@ fn draw_form(f: &mut Frame, app: &mut App, area: Rect, form: &mut crate::app::mo
             (" Cancel ".into(), ModalHit::Cancel, action_style(Emphasis::Normal)),
         ],
     );
+    if let (Some(anchor), Some(d)) = (dropdown_anchor, form.dropdown) {
+        draw_dropdown(f, app, area, anchor, form, d);
+    }
+}
+
+/// The open suggestion list of a combo field, drawn over the form under (or above) `anchor`.
+fn draw_dropdown(
+    f: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    anchor: Rect,
+    form: &crate::app::modal::Form,
+    d: crate::app::modal::Dropdown,
+) {
+    use crate::app::modal::DROPDOWN_ROWS;
+    let options = form.filtered_options(d.field);
+    let note = form.fields[d.field]
+        .options_note
+        .clone()
+        .or_else(|| options.is_empty().then(|| "No suggestions · type any value".to_string()));
+    let shown = options.len().saturating_sub(d.scroll).min(DROPDOWN_ROWS);
+    let rows = shown + usize::from(note.is_some());
+    let h = rows as u16 + 2;
+    let below = area.y + area.height - (anchor.y + 1);
+    let y = if h <= below { anchor.y + 1 } else { anchor.y.saturating_sub(h).max(area.y) };
+    let r = Rect { x: anchor.x, y, width: anchor.width, height: h.min(area.height) };
+    f.render_widget(Clear, r);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(SURFACE).fg(super::BODY));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    app.hits.add(r, Hit::Modal(ModalHit::Body));
+    let w = inner.width.saturating_sub(1) as usize;
+    for (row, (n, opt)) in options.iter().enumerate().skip(d.scroll).take(shown).enumerate() {
+        let rr = Rect { x: inner.x, y: inner.y + row as u16, width: inner.width, height: 1 };
+        let st =
+            if n == d.sel { Style::default().bg(SEL_FOCUSED).add_modifier(Modifier::BOLD) } else { Style::default() };
+        f.render_widget(Paragraph::new(format!(" {}", fit(opt, w))).style(st), rr);
+        app.hits.add(rr, Hit::Modal(ModalHit::Option(n)));
+    }
+    if let Some(note) = note {
+        let rr = Rect { x: inner.x, y: inner.y + shown as u16, width: inner.width, height: 1 };
+        f.render_widget(Paragraph::new(Span::styled(format!(" {}", fit(&note, w)), Style::default().fg(DIM))), rr);
+    }
 }
 
 fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &mut crate::app::modal::Confirm, top: bool) {
@@ -556,6 +621,7 @@ const HELP: &[(&str, &str)] = &[
     ("Tab / Shift+Tab", "cycle panes (1–5 jump to Repos/Branches/History/Changes/Diff)"),
     ("f / p / P", "fetch all · pull · push current branch"),
     ("c", "write commit message (Ctrl+S commits, Esc leaves)"),
+    ("Ctrl+G / Ctrl+Z", "in the message: generate it with AI (text there is a hint) · restore the previous text"),
     ("z", "maximize / restore the diff"),
     ("F2 / F3", "show/hide Repos · Branches panes"),
     ("F5 / Ctrl+R", "refresh everything"),

@@ -61,6 +61,8 @@ pub enum FieldKind {
     Text,
     Path,
     Check,
+    /// Free text with a dropdown of suggestions (see [`Form::dropdown`]).
+    Combo,
 }
 
 /// What Ctrl+O (or the field's button) browses for.
@@ -90,6 +92,12 @@ pub struct Field {
     /// Set once the user has typed in this field (used to stop auto-filling it).
     pub touched: bool,
     pub browse: Option<Browse>,
+    /// Suggestions offered by a [`FieldKind::Combo`] field.
+    pub options: Vec<String>,
+    /// Shown as a muted row at the end of the dropdown, e.g. "Loading models…".
+    pub options_note: Option<String>,
+    /// Not drawn and skipped by focus movement.
+    pub hidden: bool,
 }
 
 impl Field {
@@ -101,7 +109,13 @@ impl Field {
             checked: false,
             touched: false,
             browse: None,
+            options: Vec::new(),
+            options_note: None,
+            hidden: false,
         }
+    }
+    pub fn combo(label: impl Into<String>, value: impl Into<String>, options: Vec<String>) -> Self {
+        Self { kind: FieldKind::Combo, options, ..Self::text(label, value) }
     }
     pub fn path(label: impl Into<String>, value: impl Into<String>) -> Self {
         Self { kind: FieldKind::Path, browse: Some(Browse::Folder), ..Self::text(label, value) }
@@ -125,11 +139,119 @@ pub struct Form {
     /// Shown under the fields (e.g. path completion candidates).
     pub hint: Option<String>,
     pub ok_label: String,
+    /// The open suggestion list of a combo field, if any.
+    pub dropdown: Option<Dropdown>,
 }
+
+/// An open combo-field suggestion list. `sel` and `scroll` index [`Form::filtered_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dropdown {
+    pub field: usize,
+    pub sel: usize,
+    pub scroll: usize,
+}
+
+/// Rows of an open dropdown shown at once.
+pub const DROPDOWN_ROWS: usize = 8;
 
 impl Form {
     pub fn new(title: impl Into<String>, kind: FormKind, fields: Vec<Field>) -> Self {
-        Self { title: title.into(), fields, focus: 0, kind, error: None, hint: None, ok_label: "OK".into() }
+        Self {
+            title: title.into(),
+            fields,
+            focus: 0,
+            kind,
+            error: None,
+            hint: None,
+            ok_label: "OK".into(),
+            dropdown: None,
+        }
+    }
+
+    /// Move focus by `delta` visible fields (wrapping), closing any open dropdown.
+    pub fn move_focus(&mut self, delta: isize) {
+        self.dropdown = None;
+        let n = self.fields.len() as isize;
+        if n == 0 {
+            return;
+        }
+        let mut i = self.focus as isize;
+        for _ in 0..n {
+            i = (i + delta.signum()).rem_euclid(n);
+            if !self.fields[i as usize].hidden {
+                break;
+            }
+        }
+        self.focus = i as usize;
+        if delta.abs() > 1 {
+            self.move_focus(delta - delta.signum());
+        }
+    }
+
+    /// Show or hide field `i`; hiding the focused field moves focus to the next visible one.
+    pub fn set_hidden(&mut self, i: usize, hidden: bool) {
+        let Some(f) = self.fields.get_mut(i) else { return };
+        f.hidden = hidden;
+        if hidden {
+            if self.dropdown.is_some_and(|d| d.field == i) {
+                self.dropdown = None;
+            }
+            if self.focus == i {
+                self.move_focus(1);
+            }
+        }
+    }
+
+    /// The suggestions of combo field `i` that match its text (case-insensitive substring).
+    /// Text equal to an option (or empty) shows every option, so the list works as a picker.
+    pub fn filtered_options(&self, i: usize) -> Vec<String> {
+        let Some(f) = self.fields.get(i) else { return Vec::new() };
+        let text = f.input.value.trim().to_lowercase();
+        if text.is_empty() || f.options.iter().any(|o| o.to_lowercase() == text) {
+            return f.options.clone();
+        }
+        f.options.iter().filter(|o| o.to_lowercase().contains(&text)).cloned().collect()
+    }
+
+    /// Open the dropdown of combo field `i`, highlighting the option equal to its text.
+    pub fn open_dropdown(&mut self, i: usize) {
+        if self.fields.get(i).is_none_or(|f| f.kind != FieldKind::Combo || f.hidden) {
+            return;
+        }
+        let text = self.fields[i].input.value.trim().to_lowercase();
+        let sel = self.filtered_options(i).iter().position(|o| o.to_lowercase() == text).unwrap_or(0);
+        let mut d = Dropdown { field: i, sel, scroll: 0 };
+        d.scroll = sel.saturating_sub(DROPDOWN_ROWS - 1);
+        self.dropdown = Some(d);
+    }
+
+    /// Move the dropdown highlight by `delta`, keeping it in view.
+    pub fn step_dropdown(&mut self, delta: isize) {
+        let Some(mut d) = self.dropdown else { return };
+        let n = self.filtered_options(d.field).len();
+        if n == 0 {
+            return;
+        }
+        d.sel = (d.sel as isize + delta).clamp(0, n as isize - 1) as usize;
+        if d.sel < d.scroll {
+            d.scroll = d.sel;
+        } else if d.sel >= d.scroll + DROPDOWN_ROWS {
+            d.scroll = d.sel + 1 - DROPDOWN_ROWS;
+        }
+        self.dropdown = Some(d);
+    }
+
+    /// Put filtered option `n` of the open dropdown into its field and close the list.
+    /// Returns whether a value was picked.
+    pub fn pick_option(&mut self, n: usize) -> bool {
+        let Some(d) = self.dropdown.take() else { return false };
+        let Some(value) = self.filtered_options(d.field).get(n).cloned() else { return false };
+        let f = &mut self.fields[d.field];
+        f.input.set(value);
+        f.touched = true;
+        self.focus = d.field;
+        self.error = None;
+        true
     }
     pub fn ok_label(mut self, s: &str) -> Self {
         self.ok_label = s.into();
@@ -285,4 +407,63 @@ pub enum Modal {
     Import(Import),
     Azure(AzurePicker),
     Help { offset: usize },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form() -> Form {
+        let opts = ["fable", "opus", "sonnet", "haiku"].map(String::from).to_vec();
+        Form::new(
+            "T",
+            FormKind::AddRemote,
+            vec![Field::combo("Model", "", opts), Field::text("Hidden", ""), Field::text("Last", "")],
+        )
+    }
+
+    #[test]
+    fn filtered_options_match_case_insensitively() {
+        let mut f = form();
+        assert_eq!(f.filtered_options(0).len(), 4);
+        f.fields[0].input.set("SON");
+        assert_eq!(f.filtered_options(0), ["sonnet"]);
+        f.fields[0].input.set("o");
+        assert_eq!(f.filtered_options(0), ["opus", "sonnet"]);
+        // An exact value shows everything so the list stays a picker.
+        f.fields[0].input.set("Opus");
+        assert_eq!(f.filtered_options(0).len(), 4);
+        f.open_dropdown(0);
+        assert_eq!(f.dropdown.unwrap().sel, 1);
+    }
+
+    #[test]
+    fn pick_and_step() {
+        let mut f = form();
+        f.open_dropdown(0);
+        f.step_dropdown(2);
+        f.step_dropdown(10);
+        assert_eq!(f.dropdown.unwrap().sel, 3);
+        assert!(f.pick_option(3));
+        assert_eq!(f.value(0), "haiku");
+        assert!(f.dropdown.is_none());
+        // Text fields have no dropdown.
+        f.open_dropdown(2);
+        assert!(f.dropdown.is_none());
+    }
+
+    #[test]
+    fn focus_skips_hidden_fields() {
+        let mut f = form();
+        f.set_hidden(1, true);
+        f.move_focus(1);
+        assert_eq!(f.focus, 2);
+        f.move_focus(1);
+        assert_eq!(f.focus, 0);
+        f.move_focus(-1);
+        assert_eq!(f.focus, 2);
+        f.focus = 1;
+        f.set_hidden(1, true);
+        assert_eq!(f.focus, 2);
+    }
 }

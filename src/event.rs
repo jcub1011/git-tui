@@ -55,6 +55,17 @@ pub enum JobMsg {
         epoch: u64,
         message: String,
     },
+    /// The models a provider offers, for the AI Settings model dropdown.
+    AiModels {
+        key: crate::ai::ModelsKey,
+        result: Result<Vec<String>, String>,
+    },
+    /// A generated commit message (see `RepoView::ai_gen`).
+    AiCommitMessage {
+        epoch: u64,
+        ai_gen: u64,
+        result: Result<crate::ai::commit::Generated, String>,
+    },
     OpOutput {
         op_id: u64,
         line: OutLine,

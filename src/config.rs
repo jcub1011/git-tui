@@ -15,6 +15,8 @@ pub struct Config {
     /// Display names for repo groups, keyed by normalized remote (`host/org/.../repo`).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub group_aliases: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub ai: AiConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -39,6 +41,8 @@ pub struct UiConfig {
     pub detail_width: u16,
     /// Height of the diff pane as a percentage of the main area.
     pub diff_height_pct: u16,
+    /// Rows of the commit message box in the Changes pane, its title row included.
+    pub message_height: u16,
     pub show_repos: bool,
     pub show_refs: bool,
     /// Graph shows every branch (true) or only HEAD's history (false).
@@ -56,6 +60,9 @@ pub struct UiConfig {
     /// Show a tooltip after the mouse rests on something.
     pub tooltips: bool,
 }
+
+/// Default height of the commit message box (see [`UiConfig::message_height`]).
+pub const DEFAULT_MESSAGE_HEIGHT: u16 = 8;
 
 /// Column widths and visibility in the History pane. The message column takes what is left.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -84,6 +91,7 @@ impl Default for UiConfig {
             refs_width: 30,
             detail_width: 46,
             diff_height_pct: 50,
+            message_height: DEFAULT_MESSAGE_HEIGHT,
             show_repos: true,
             show_refs: true,
             all_branches: true,
@@ -96,6 +104,131 @@ impl Default for UiConfig {
             priority_branches: crate::app::branch_tree::default_priority(),
             tooltips: true,
         }
+    }
+}
+
+/// AI features (commit message generation for now). Keys are never stored here: only the name
+/// of an environment variable or a command that prints the key.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiConfig {
+    pub provider: AiProvider,
+    /// Upper bound on one generation, in seconds.
+    pub timeout_secs: u64,
+    pub claude_cli: ClaudeCliConfig,
+    pub anthropic: AnthropicConfig,
+    pub openai: OpenAiConfig,
+    pub commit: AiCommitConfig,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: AiProvider::ClaudeCli,
+            timeout_secs: 120,
+            claude_cli: ClaudeCliConfig::default(),
+            anthropic: AnthropicConfig::default(),
+            openai: OpenAiConfig::default(),
+            commit: AiCommitConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiProvider {
+    /// The Claude Code CLI (`claude -p`), using the user's Claude Code login.
+    ClaudeCli,
+    /// The Anthropic API through the official SDK.
+    Anthropic,
+    /// Any server speaking the OpenAI Chat Completions API (OpenAI, Ollama, LM Studio, ...).
+    OpenaiCompatible,
+}
+
+impl AiProvider {
+    pub const ALL: [AiProvider; 3] = [AiProvider::ClaudeCli, AiProvider::Anthropic, AiProvider::OpenaiCompatible];
+
+    /// The name used in the config file and the settings form.
+    pub fn id(self) -> &'static str {
+        match self {
+            AiProvider::ClaudeCli => "claude-cli",
+            AiProvider::Anthropic => "anthropic",
+            AiProvider::OpenaiCompatible => "openai-compatible",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id().eq_ignore_ascii_case(s.trim()))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ClaudeCliConfig {
+    /// Executable name or path.
+    pub path: String,
+    /// Model alias or name; empty uses the CLI's default.
+    pub model: String,
+}
+
+impl Default for ClaudeCliConfig {
+    fn default() -> Self {
+        Self { path: "claude".into(), model: crate::ai::DEFAULT_ALIAS.into() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AnthropicConfig {
+    pub model: String,
+    /// Environment variable holding the key; empty uses the SDK's own lookup
+    /// (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, or an `ant auth login` profile).
+    pub api_key_env: String,
+    /// Command whose standard output is the key (e.g. a password manager CLI).
+    pub api_key_cmd: String,
+}
+
+impl Default for AnthropicConfig {
+    fn default() -> Self {
+        // An alias: resolved to the newest matching model when a request is made.
+        Self { model: crate::ai::DEFAULT_ALIAS.into(), api_key_env: String::new(), api_key_cmd: String::new() }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OpenAiConfig {
+    /// Base URL up to and including the version segment, e.g. `http://localhost:11434/v1`.
+    pub base_url: String,
+    pub model: String,
+    /// Environment variable holding the key; a server without auth (Ollama) needs none.
+    pub api_key_env: String,
+    pub api_key_cmd: String,
+}
+
+impl Default for OpenAiConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.openai.com/v1".into(),
+            model: String::new(),
+            api_key_env: "OPENAI_API_KEY".into(),
+            api_key_cmd: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiCommitConfig {
+    /// Extra instructions appended to the prompt, e.g. "Use Conventional Commits".
+    pub instructions: String,
+    /// Staged diff sent to the model is cut (at file boundaries) beyond this many bytes.
+    pub max_diff_bytes: usize,
+}
+
+impl Default for AiCommitConfig {
+    fn default() -> Self {
+        Self { instructions: String::new(), max_diff_bytes: 200_000 }
     }
 }
 
@@ -128,5 +261,40 @@ impl Config {
         std::fs::write(&tmp, text)?;
         std::fs::rename(&tmp, path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_without_ai_section_loads_defaults() {
+        let cfg: Config = toml::from_str("[ui]\nshow_repos = false\n").unwrap();
+        assert_eq!(cfg.ai, AiConfig::default());
+        assert_eq!(cfg.ai.provider, AiProvider::ClaudeCli);
+    }
+
+    #[test]
+    fn ai_section_round_trips() {
+        let mut cfg = Config::default();
+        cfg.ai.provider = AiProvider::OpenaiCompatible;
+        cfg.ai.openai.model = "llama3".into();
+        cfg.ai.commit.instructions = "Use Conventional Commits".into();
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("provider = \"openai-compatible\""), "{text}");
+        let back: Config = toml::from_str(&text).unwrap();
+        assert_eq!(back.ai, cfg.ai);
+        // Partial sections fill in the rest.
+        let cfg: Config = toml::from_str("[ai.anthropic]\napi_key_env = \"MY_KEY\"\n").unwrap();
+        assert_eq!(cfg.ai.anthropic.model, "haiku");
+        assert_eq!(cfg.ai.claude_cli.model, "haiku");
+        assert_eq!(cfg.ai.anthropic.api_key_env, "MY_KEY");
+    }
+
+    #[test]
+    fn provider_parse() {
+        assert_eq!(AiProvider::parse(" Anthropic "), Some(AiProvider::Anthropic));
+        assert_eq!(AiProvider::parse("gpt"), None);
     }
 }

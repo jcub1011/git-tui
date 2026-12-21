@@ -43,7 +43,7 @@ impl App {
     /// How long the event loop may sleep before something on screen needs to change.
     pub fn wake_after(&self) -> Duration {
         // Animate spinners: running ops, and the file lists while they are still the cached ones.
-        let busy = !self.running.is_empty() || self.view.as_ref().is_some_and(|v| v.stale_status);
+        let busy = !self.running.is_empty() || self.view.as_ref().is_some_and(|v| v.stale_status || v.ai_pending);
         let base = if busy { Duration::from_millis(120) } else { Duration::from_millis(1000) };
         match self.hover {
             Some(h) if self.config.ui.tooltips && h.since.elapsed() < TOOLTIP_DELAY => {
@@ -57,6 +57,7 @@ impl App {
         let one = |s: &str| Some(vec![s.to_string()]);
         match hit {
             Hit::Button(b) => self.button_tooltip(b).map(|s| vec![s]),
+            Hit::Splitter(crate::ui::hit::Split::Message) => one("Drag to resize · double-click to reset"),
             Hit::Splitter(_) => one("Drag to resize"),
             Hit::ColumnDivider(Column::Graph) => one("Drag to resize the graph · double-click to fit it to the lanes"),
             Hit::ColumnDivider(_) => one("Drag to resize · double-click to reset"),
@@ -97,6 +98,16 @@ impl App {
                 Button::DiscardSelected => "Discard changes to the selected files (d, confirms)",
                 Button::DiscardAll => "Discard every unstaged change, deleting untracked files (confirms)",
                 Button::Commit => "Commit the staged changes (Ctrl+S in the message)",
+                Button::AiGenerate => {
+                    return Some(if self.view.as_ref().is_some_and(|v| v.ai_pending) {
+                        "Cancel generating the commit message (Esc in the message)".to_string()
+                    } else {
+                        format!(
+                            "Generate a commit message from the staged changes with {} (Ctrl+G). Text already in the box is used as a hint. Right-click for AI Settings.",
+                            crate::ai::describe(&self.config.ai)
+                        )
+                    });
+                }
                 Button::ToggleAmend => "Amend the last commit instead of making a new one (A in Changes)",
                 Button::SeqContinue => "Continue the merge, rebase, cherry-pick, or revert after resolving conflicts",
                 Button::SeqAbort => "Abort and return to the state before it started",

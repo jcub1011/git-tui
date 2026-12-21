@@ -19,6 +19,8 @@ pub enum Split {
     Refs,
     Detail,
     Diff,
+    /// The top edge of the commit message box (resizes it vertically).
+    Message,
 }
 
 /// Columns of the History pane.
@@ -65,6 +67,8 @@ pub enum Button {
     DiscardAll,
     Commit,
     ToggleAmend,
+    /// Generate a commit message with AI (cancels while one is being generated).
+    AiGenerate,
     SeqContinue,
     SeqAbort,
     SeqSkip,
@@ -92,6 +96,10 @@ pub enum ModalHit {
     Browse(usize),
     /// An organization chip in the Azure DevOps picker.
     Chip(usize),
+    /// The ▾ button of a combo field: opens or closes its suggestions.
+    DropToggle(usize),
+    /// A row of the open combo dropdown (index into the filtered options).
+    Option(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -81,6 +81,7 @@ impl App {
                 ));
                 f
             }
+            FormKind::AiSettings(_) => return self.open_ai_settings(),
             FormKind::CloneNew => return self.open_clone_form(String::new()),
             FormKind::AddExisting => {
                 let start = self
@@ -205,10 +206,117 @@ impl App {
             .unwrap_or_default()
     }
 
+    pub fn open_ai_settings(&mut self) {
+        let ai = self.config.ai.clone();
+        let (model, key_env) = ai_provider_fields(&ai, ai.provider);
+        let providers = crate::config::AiProvider::ALL.map(|p| p.id().to_string()).to_vec();
+        let mut form = Form::new(
+            "AI Settings",
+            FormKind::AiSettings(Box::new(ai.clone())),
+            vec![
+                Field::combo("Provider", ai.provider.id(), providers),
+                Field::combo("Model", model, Vec::new()),
+                Field::text("API key environment variable", key_env),
+                Field::text("Base URL", ai.openai.base_url.clone()),
+                Field::text("Commit message instructions (optional)", ai.commit.instructions.clone()),
+            ],
+        )
+        .ok_label("Save");
+        Self::form_changed(&mut form);
+        self.refresh_model_options(&mut form, true);
+        self.modals.push(Modal::Form(form));
+    }
+
+    /// Follow-up to [`Self::form_changed`] that needs the app (background fetches, caches).
+    pub fn after_form_changed(&mut self, form: &mut Form) {
+        // Don't fetch on every keystroke of the URL or key: the list loads once those are left
+        // or the Model list is opened.
+        let editing_connection = matches!(form.focus, 2 | 3);
+        self.refresh_model_options(form, !editing_connection);
+    }
+
+    /// A combo field's dropdown was opened by the user.
+    pub fn combo_opened(&mut self, form: &mut Form, field: usize) {
+        if matches!(form.kind, FormKind::AiSettings(_)) && field == 1 {
+            // An explicit open retries a failed listing.
+            if let Some(key) = ai_form_config(form).and_then(|c| crate::ai::ModelsKey::of(&c, c.provider))
+                && matches!(self.ai_models.get(&key), Some(super::ModelsState::Failed(_)))
+            {
+                self.ai_models.remove(&key);
+            }
+            self.refresh_model_options(form, true);
+        }
+    }
+
+    /// Fill the AI Settings Model dropdown for the selected provider, starting a fetch of the
+    /// live list when `fetch` is set and nothing is cached for these connection settings.
+    pub fn refresh_model_options(&mut self, form: &mut Form, fetch: bool) {
+        use super::ModelsState;
+        use crate::config::AiProvider;
+        let Some(cfg) = ai_form_config(form) else { return };
+        let provider = cfg.provider;
+        let mut options: Vec<String> = match provider {
+            // Generic aliases only: never versioned model IDs.
+            AiProvider::ClaudeCli | AiProvider::Anthropic => crate::ai::ALIASES.map(String::from).to_vec(),
+            AiProvider::OpenaiCompatible => Vec::new(),
+        };
+        let mut note = None;
+        if let Some(key) = crate::ai::ModelsKey::of(&cfg, provider) {
+            if fetch && !self.ai_models.contains_key(&key) {
+                self.ai_models.insert(key.clone(), ModelsState::Loading);
+                let k = key.clone();
+                self.spawn(move || {
+                    let result = crate::ai::list_models(&cfg, provider).map_err(|e| format!("{e:#}"));
+                    crate::event::JobMsg::AiModels { key: k, result }
+                });
+            }
+            note = match self.ai_models.get(&key) {
+                Some(ModelsState::Ready(list)) => {
+                    options.extend(list.iter().filter(|m| !options.contains(m)).cloned().collect::<Vec<_>>());
+                    list.is_empty().then(|| "No models listed · type any model".to_string())
+                }
+                Some(ModelsState::Loading) => Some("Loading models…".to_string()),
+                Some(ModelsState::Failed(e)) => Some(format!("Couldn't list models: {e}")),
+                None => Some("Open this list to load the available models".to_string()),
+            };
+        }
+        let field = &mut form.fields[1];
+        field.options = options;
+        field.options_note = note;
+        if let Some(d) = form.dropdown {
+            let n = form.filtered_options(d.field).len();
+            let d = form.dropdown.as_mut().expect("checked");
+            d.sel = d.sel.min(n.saturating_sub(1));
+            d.scroll = d.scroll.min(d.sel);
+        }
+    }
+
     /// Called after any edit in a form so dependent fields can update.
     pub fn form_changed(form: &mut Form) {
         if matches!(form.kind, FormKind::CloneNew) {
             suggest_clone_folder(form);
+        }
+        if let FormKind::AiSettings(_) = &form.kind
+            && let Some(p) = crate::config::AiProvider::parse(&form.value(0))
+        {
+            let (model, key_env) = (form.value(1), form.value(2));
+            let FormKind::AiSettings(ai) = &mut form.kind else { unreachable!() };
+            if p != ai.provider {
+                // Keep what was typed for the old provider, then show the new provider's values.
+                let old = ai.provider;
+                set_ai_provider_fields(ai, old, model, key_env);
+                ai.provider = p;
+                let (m, k) = ai_provider_fields(ai, p);
+                form.fields[1].input.set(m);
+                form.fields[2].input.set(k);
+            }
+        }
+        if let FormKind::AiSettings(ai) = &form.kind {
+            // Only show the connection fields the selected provider uses.
+            let p = ai.provider;
+            form.hint = Some(ai_settings_hint(p));
+            form.set_hidden(2, p == crate::config::AiProvider::ClaudeCli);
+            form.set_hidden(3, p != crate::config::AiProvider::OpenaiCompatible);
         }
     }
 
@@ -227,6 +335,26 @@ impl App {
             FormKind::Alias(target) => {
                 let alias = Some(form.value(0)).filter(|a| !a.is_empty());
                 self.set_alias(&target, alias);
+            }
+            FormKind::AiSettings(mut ai) => {
+                let Some(provider) = crate::config::AiProvider::parse(&form.value(0)) else {
+                    fail!("Provider must be one of: claude-cli, anthropic, openai-compatible")
+                };
+                set_ai_provider_fields(&mut ai, provider, form.value(1), form.value(2));
+                ai.provider = provider;
+                ai.openai.base_url = form.value(3);
+                ai.commit.instructions = form.value(4);
+                if provider == crate::config::AiProvider::OpenaiCompatible {
+                    if ai.openai.base_url.is_empty() {
+                        fail!("Enter the server's base URL, e.g. http://localhost:11434/v1");
+                    }
+                    if ai.openai.model.is_empty() {
+                        fail!("Enter the model to use on that server");
+                    }
+                }
+                self.config.ai = *ai;
+                self.save_config();
+                self.toast_info(format!("AI provider: {}", crate::ai::describe(&self.config.ai)));
             }
             FormKind::PriorityBranches => {
                 let list: Vec<String> =
@@ -476,4 +604,61 @@ fn suggest_clone_folder(form: &mut Form) {
     let name =
         if parent.as_os_str().is_empty() { key.name.clone() } else { registry::free_folder_name(&parent, &key.name) };
     form.fields[2].input.set(name);
+}
+
+/// The model and key variable the AI Settings form shows for `p`.
+fn ai_provider_fields(ai: &crate::config::AiConfig, p: crate::config::AiProvider) -> (String, String) {
+    use crate::config::AiProvider;
+    match p {
+        AiProvider::ClaudeCli => (ai.claude_cli.model.clone(), String::new()),
+        AiProvider::Anthropic => (ai.anthropic.model.clone(), ai.anthropic.api_key_env.clone()),
+        AiProvider::OpenaiCompatible => (ai.openai.model.clone(), ai.openai.api_key_env.clone()),
+    }
+}
+
+fn set_ai_provider_fields(
+    ai: &mut crate::config::AiConfig,
+    p: crate::config::AiProvider,
+    model: String,
+    key_env: String,
+) {
+    use crate::config::AiProvider;
+    match p {
+        AiProvider::ClaudeCli => ai.claude_cli.model = model,
+        AiProvider::Anthropic => {
+            ai.anthropic.model = model;
+            ai.anthropic.api_key_env = key_env;
+        }
+        AiProvider::OpenaiCompatible => {
+            ai.openai.model = model;
+            ai.openai.api_key_env = key_env;
+        }
+    }
+}
+
+/// The AI settings the form currently describes (its snapshot plus the visible field values).
+fn ai_form_config(form: &Form) -> Option<crate::config::AiConfig> {
+    let FormKind::AiSettings(ai) = &form.kind else { return None };
+    let mut cfg = (**ai).clone();
+    let provider = cfg.provider;
+    set_ai_provider_fields(&mut cfg, provider, form.value(1), form.value(2));
+    cfg.openai.base_url = form.value(3);
+    Some(cfg)
+}
+
+fn ai_settings_hint(p: crate::config::AiProvider) -> String {
+    use crate::config::AiProvider;
+    // Two lines at most: the form shows no more.
+    match p {
+        AiProvider::ClaudeCli => {
+            "Uses your Claude Code login (`claude -p`); no key needed. Empty model = Claude Code's default."
+        }
+        AiProvider::Anthropic => {
+            "Claude API. Aliases pick the newest model. Empty key variable = ANTHROPIC_API_KEY or `ant auth login`."
+        }
+        AiProvider::OpenaiCompatible => {
+            "Calls {base URL}/chat/completions (OpenAI, Ollama, LM Studio…). Empty key variable = no auth."
+        }
+    }
+    .to_string()
 }

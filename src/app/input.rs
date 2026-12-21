@@ -32,17 +32,20 @@ impl App {
     }
 
     fn handle_paste(&mut self, s: &str) {
+        if let Some(Modal::Form(mut f)) = self.modals.pop_if(|m| matches!(m, Modal::Form(_))) {
+            if let Some(field) = f.fields.get_mut(f.focus)
+                && field.kind != FieldKind::Check
+            {
+                field.input.insert_str(s.trim());
+                field.touched = true;
+            }
+            Self::form_changed(&mut f);
+            self.after_form_changed(&mut f);
+            self.modals.push(Modal::Form(f));
+            return;
+        }
         if let Some(m) = self.modals.last_mut() {
             match m {
-                Modal::Form(f) => {
-                    if let Some(field) = f.fields.get_mut(f.focus)
-                        && field.kind != FieldKind::Check
-                    {
-                        field.input.insert_str(s.trim());
-                        field.touched = true;
-                    }
-                    Self::form_changed(f);
-                }
                 Modal::Confirm(c) if c.require.is_some() => c.input.insert_str(s.trim()),
                 Modal::Azure(az) => match az.focus {
                     AzureFocus::Org => az.org.insert_str(s.trim()),
@@ -57,6 +60,9 @@ impl App {
         }
         match self.focus {
             Pane::Message => {
+                if self.ai_busy() {
+                    return;
+                }
                 if let Some(v) = &mut self.view {
                     v.message.insert_str(s);
                 }
@@ -580,15 +586,28 @@ impl App {
     fn message_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let ai_pending = self.view.as_ref().is_some_and(|v| v.ai_pending);
         match k.code {
+            KeyCode::Esc if ai_pending => self.dispatch(Action::AiCancel),
             KeyCode::Esc => self.focus = Pane::Detail,
             KeyCode::Tab => self.cycle_focus(1),
             KeyCode::Char('s') if ctrl => self.dispatch(Action::Commit),
             KeyCode::Enter if ctrl || alt => self.dispatch(Action::Commit),
             KeyCode::Char('a') if ctrl => self.dispatch(Action::ToggleAmend),
+            KeyCode::Char('g') if ctrl => self.dispatch(Action::AiCommitMessage),
+            KeyCode::Char('z') if ctrl => self.dispatch(Action::AiUndo),
+            // The box is read-only until the generated message arrives or is canceled.
+            _ if ai_pending => {
+                self.ai_busy();
+            }
             _ => {
                 if let Some(v) = &mut self.view {
+                    let before = v.message_backup.is_some().then(|| v.message.lines.clone());
                     v.message.handle_key(&k);
+                    // Once the generated text is edited, Ctrl+Z would throw the edits away.
+                    if before.is_some_and(|b| b != v.message.lines) {
+                        v.message_backup = None;
+                    }
                 }
             }
         }
@@ -615,10 +634,62 @@ impl App {
                 _ => self.modals.push(Modal::Menu(menu)),
             },
             Modal::Form(mut form) => {
-                let n = form.fields.len();
                 let kind = form.fields.get(form.focus).map(|f| f.kind);
+                let alt = k.modifiers.contains(KeyModifiers::ALT);
+                // An open dropdown takes navigation keys first.
+                if form.dropdown.is_some() {
+                    let handled = match k.code {
+                        KeyCode::Esc => {
+                            form.dropdown = None;
+                            true
+                        }
+                        KeyCode::Down => {
+                            form.step_dropdown(1);
+                            true
+                        }
+                        KeyCode::Up if alt => {
+                            form.dropdown = None;
+                            true
+                        }
+                        KeyCode::Up => {
+                            form.step_dropdown(-1);
+                            true
+                        }
+                        KeyCode::PageDown => {
+                            form.step_dropdown(crate::app::modal::DROPDOWN_ROWS as isize);
+                            true
+                        }
+                        KeyCode::PageUp => {
+                            form.step_dropdown(-(crate::app::modal::DROPDOWN_ROWS as isize));
+                            true
+                        }
+                        KeyCode::Enter => {
+                            let sel = form.dropdown.map(|d| d.sel).unwrap_or(0);
+                            if form.pick_option(sel) {
+                                Self::form_changed(&mut form);
+                                self.after_form_changed(&mut form);
+                            } else {
+                                form.dropdown = None;
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        self.modals.push(Modal::Form(form));
+                        return;
+                    }
+                }
                 match k.code {
                     KeyCode::Esc => return,
+                    KeyCode::Down | KeyCode::F(4)
+                        if kind == Some(FieldKind::Combo)
+                            && (alt || k.code == KeyCode::F(4) || form.dropdown.is_none()) =>
+                    {
+                        let i = form.focus;
+                        form.open_dropdown(i);
+                        self.combo_opened(&mut form, i);
+                    }
                     KeyCode::Char('o') if k.modifiers.contains(KeyModifiers::CONTROL) => {
                         let target = form.browse_target();
                         self.modals.push(Modal::Form(form));
@@ -647,8 +718,8 @@ impl App {
                         };
                         Self::form_changed(&mut form);
                     }
-                    KeyCode::Tab | KeyCode::Down => form.focus = (form.focus + 1) % n,
-                    KeyCode::BackTab | KeyCode::Up => form.focus = (form.focus + n - 1) % n,
+                    KeyCode::Tab | KeyCode::Down => form.move_focus(1),
+                    KeyCode::BackTab | KeyCode::Up => form.move_focus(-1),
                     KeyCode::Char(' ') if kind == Some(FieldKind::Check) => {
                         let f = &mut form.fields[form.focus];
                         f.checked = !f.checked;
@@ -656,10 +727,21 @@ impl App {
                     _ => {
                         if kind != Some(FieldKind::Check) {
                             let f = &mut form.fields[form.focus];
+                            let before = f.input.value.clone();
                             if f.input.handle_key(&k) {
                                 f.touched = true;
                                 form.error = None;
+                                // Typing in a combo field shows the matching suggestions.
+                                if kind == Some(FieldKind::Combo) && form.fields[form.focus].input.value != before {
+                                    let i = form.focus;
+                                    form.open_dropdown(i);
+                                    if let Some(d) = &mut form.dropdown {
+                                        d.sel = 0;
+                                        d.scroll = 0;
+                                    }
+                                }
                                 Self::form_changed(&mut form);
+                                self.after_form_changed(&mut form);
                             }
                         }
                     }
@@ -867,6 +949,10 @@ impl App {
             return self.modal_click(hit, double);
         }
         match hit {
+            Hit::Splitter(Split::Message) if double => {
+                self.config.ui.message_height = crate::config::DEFAULT_MESSAGE_HEIGHT;
+                self.save_config();
+            }
             Hit::Splitter(s) => self.drag = Some(Drag::Split(s)),
             Hit::ColumnDivider(c) => {
                 if double {
@@ -879,7 +965,9 @@ impl App {
             Hit::Pane(p) => {
                 if p == Pane::Message {
                     self.focus = Pane::Message;
-                    if let (Some(r), Some(v)) = (self.hits.rect_of(Hit::Pane(Pane::Message)), self.view.as_mut()) {
+                    if let (Some(r), Some(v)) = (self.hits.rect_of(Hit::Pane(Pane::Message)), self.view.as_mut())
+                        && !v.ai_pending
+                    {
                         v.message.click((y - r.y) as usize, (x - r.x) as usize);
                     }
                 } else {
@@ -1014,6 +1102,7 @@ impl App {
                 self.diff_menu(x, y);
             }
             Hit::Pane(Pane::Repos) => self.repos_header_menu(x, y),
+            Hit::Pane(Pane::Message) | Hit::Button(Button::AiGenerate) => self.message_menu(x, y),
             Hit::Button(Button::ReposMenu) => self.repos_header_menu(x, y),
             _ => {}
         }
@@ -1044,6 +1133,10 @@ impl App {
             Button::UnstageAll => self.stage_all(false),
             Button::Commit => self.dispatch(Action::Commit),
             Button::ToggleAmend => self.dispatch(Action::ToggleAmend),
+            Button::AiGenerate => {
+                let pending = self.view.as_ref().is_some_and(|v| v.ai_pending);
+                self.dispatch(if pending { Action::AiCancel } else { Action::AiCommitMessage });
+            }
             Button::SeqContinue => self.sequencer_action("continue"),
             Button::SeqAbort => self.sequencer_action("abort"),
             Button::SeqSkip => self.sequencer_action("skip"),
@@ -1109,6 +1202,28 @@ impl App {
                         form.fields[i].checked = !form.fields[i].checked;
                     }
                     form.focus = i;
+                    form.dropdown = None;
+                    self.modals.push(Modal::Form(form));
+                }
+                ModalHit::DropToggle(i) => {
+                    form.focus = i;
+                    if form.dropdown.is_some_and(|d| d.field == i) {
+                        form.dropdown = None;
+                    } else {
+                        form.open_dropdown(i);
+                        self.combo_opened(&mut form, i);
+                    }
+                    self.modals.push(Modal::Form(form));
+                }
+                ModalHit::Option(n) => {
+                    if form.pick_option(n) {
+                        Self::form_changed(&mut form);
+                        self.after_form_changed(&mut form);
+                    }
+                    self.modals.push(Modal::Form(form));
+                }
+                ModalHit::Body => {
+                    form.dropdown = None;
                     self.modals.push(Modal::Form(form));
                 }
                 ModalHit::Ok => {
@@ -1207,6 +1322,12 @@ impl App {
                         let right = a.columns.x + a.columns.width;
                         let w = right.saturating_sub(x);
                         self.config.ui.detail_width = w.clamp(20, a.columns.width * 2 / 3);
+                    }
+                    Split::Message => {
+                        // The title row follows the pointer: everything below it is the box.
+                        let bottom = a.wip.y + a.wip.height;
+                        let h = bottom.saturating_sub(y);
+                        self.config.ui.message_height = crate::ui::detail::message_height(h, a.wip.height);
                     }
                     Split::Diff => {
                         let bottom = a.main.y + a.main.height;
@@ -1322,9 +1443,7 @@ impl App {
             }
             Pane::Message => {
                 if let Some(v) = &mut self.view {
-                    let n = v.message.lines.len();
-                    v.message.scroll =
-                        (v.message.scroll as isize + delta).clamp(0, n.saturating_sub(1) as isize) as usize;
+                    v.message.scroll_by(delta);
                 }
             }
         }

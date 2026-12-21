@@ -1,5 +1,6 @@
 //! git-tui: a fast, mouse-friendly terminal git client.
 
+mod ai;
 mod app;
 mod azure;
 mod cache;

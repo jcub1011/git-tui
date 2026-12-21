@@ -301,6 +301,11 @@ pub struct RepoView {
     pub detail_picked: HashSet<(FileSection, String)>,
     pub message: TextArea,
     pub amend: bool,
+    /// Which commit message generation is current; a result for an older one is dropped.
+    pub ai_gen: u64,
+    pub ai_pending: bool,
+    /// The message as it was before the last generation replaced it (Ctrl+Z restores it).
+    pub message_backup: Option<String>,
 
     pub diff: Option<DiffView>,
     pub diff_gen: u64,
@@ -367,6 +372,9 @@ impl RepoView {
             detail_picked: HashSet::new(),
             message: TextArea::default(),
             amend: false,
+            ai_gen: 0,
+            ai_pending: false,
+            message_backup: None,
             diff: None,
             diff_gen: 0,
             diff_maximized: false,

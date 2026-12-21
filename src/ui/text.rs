@@ -177,17 +177,70 @@ impl TextInput {
     }
 }
 
+/// Multi-line text with a cursor. Long lines are soft-wrapped for display at `wrap_width`
+/// (0 = no wrapping); the text itself keeps its own line breaks. `scroll` counts display rows.
 #[derive(Debug, Clone)]
 pub struct TextArea {
     pub lines: Vec<String>,
     pub row: usize,
     pub col: usize,
     pub scroll: usize,
+    pub wrap_width: usize,
+    /// Keep the cursor in view when drawing. Set by edits and cursor moves; cleared by
+    /// [`TextArea::scroll_by`] so wheel scrolling can move away from the cursor.
+    pub follow_cursor: bool,
 }
 
 impl Default for TextArea {
     fn default() -> Self {
-        Self { lines: vec![String::new()], row: 0, col: 0, scroll: 0 }
+        Self { lines: vec![String::new()], row: 0, col: 0, scroll: 0, wrap_width: 0, follow_cursor: true }
+    }
+}
+
+/// One display row: chars `start..end` of `lines[line]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VisualRow {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Split a line into display rows of at most `width` columns, breaking after spaces where
+/// possible (a word longer than the width is split). Returns `(start, end)` char ranges.
+fn wrap_line(line: &str, width: usize) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    if width == 0 || n == 0 {
+        return vec![(0, n)];
+    }
+    let cw = |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+    let mut rows = Vec::new();
+    let mut start = 0;
+    loop {
+        let (mut used, mut i, mut last_space) = (0, start, None);
+        while i < n && used + cw(chars[i]) <= width {
+            if chars[i] == ' ' {
+                last_space = Some(i);
+            }
+            used += cw(chars[i]);
+            i += 1;
+        }
+        // Trailing spaces stay on the row they follow, even past the width.
+        while i < n && chars[i] == ' ' {
+            last_space = Some(i);
+            i += 1;
+        }
+        if i >= n {
+            rows.push((start, n));
+            return rows;
+        }
+        let end = match last_space {
+            Some(s) if s >= start => s + 1,
+            _ if i == start => start + 1,
+            _ => i,
+        };
+        rows.push((start, end));
+        start = end;
     }
 }
 
@@ -208,6 +261,7 @@ impl TextArea {
         self.row = self.lines.len() - 1;
         self.col = char_len(&self.lines[self.row]);
         self.scroll = 0;
+        self.follow_cursor = true;
     }
 
     pub fn clear(&mut self) {
@@ -215,6 +269,7 @@ impl TextArea {
     }
 
     pub fn insert_str(&mut self, s: &str) {
+        self.follow_cursor = true;
         for (i, part) in s.split('\n').enumerate() {
             if i > 0 {
                 self.newline();
@@ -297,55 +352,122 @@ impl TextArea {
                     self.col = 0;
                 }
             }
-            KeyCode::Up => {
-                if self.row > 0 {
-                    self.row -= 1;
-                    self.col = self.col.min(char_len(&self.lines[self.row]));
-                }
-            }
-            KeyCode::Down => {
-                if self.row + 1 < self.lines.len() {
-                    self.row += 1;
-                    self.col = self.col.min(char_len(&self.lines[self.row]));
-                }
-            }
+            KeyCode::Up => self.move_visual(-1),
+            KeyCode::Down => self.move_visual(1),
             KeyCode::Home => self.col = 0,
             KeyCode::End => self.col = char_len(&self.lines[self.row]),
             _ => return false,
         }
+        self.follow_cursor = true;
         true
+    }
+
+    /// The display rows of the whole text at the current `wrap_width`.
+    pub fn visual_rows(&self) -> Vec<VisualRow> {
+        let mut out = Vec::new();
+        for (line, text) in self.lines.iter().enumerate() {
+            out.extend(wrap_line(text, self.wrap_width).into_iter().map(|(start, end)| VisualRow { line, start, end }));
+        }
+        out
+    }
+
+    /// The text of a display row.
+    pub fn row_text(&self, r: VisualRow) -> String {
+        self.lines[r.line].chars().skip(r.start).take(r.end - r.start).collect()
+    }
+
+    /// Display row index of the cursor and its column (in cells) within that row.
+    pub fn cursor_visual(&self) -> (usize, usize) {
+        let rows = self.visual_rows();
+        let (i, r) = Self::cursor_row(&rows, self.row, self.col);
+        let x = self.lines[self.row].chars().skip(r.start).take(self.col - r.start).collect::<String>().width();
+        (i, x)
+    }
+
+    /// The display row holding (`line`, `col`): a column at a wrap point belongs to the next row.
+    fn cursor_row(rows: &[VisualRow], line: usize, col: usize) -> (usize, VisualRow) {
+        let first = rows.iter().position(|r| r.line == line).unwrap_or(0);
+        let mut i = first;
+        while i + 1 < rows.len() && rows[i + 1].line == line && col >= rows[i].end {
+            i += 1;
+        }
+        (i, rows[i])
+    }
+
+    /// Put the cursor on display row `i` at cell column `x` (or the row's end).
+    fn place(&mut self, rows: &[VisualRow], i: usize, x: usize) {
+        let r = rows[i];
+        let last_of_line = rows.get(i + 1).is_none_or(|n| n.line != r.line);
+        let mut w = 0;
+        let mut col = r.start;
+        for c in self.lines[r.line].chars().skip(r.start).take(r.end - r.start) {
+            let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+            if w + cw > x {
+                break;
+            }
+            w += cw;
+            col += 1;
+        }
+        // Stay on this row: its end is the next row's start unless it ends the line.
+        if !last_of_line && col >= r.end {
+            col = r.end.saturating_sub(1).max(r.start);
+        }
+        self.row = r.line;
+        self.col = col;
+    }
+
+    /// Move the cursor up or down one display row, keeping its column where possible.
+    fn move_visual(&mut self, delta: isize) {
+        let rows = self.visual_rows();
+        let (i, _) = Self::cursor_row(&rows, self.row, self.col);
+        let (_, x) = self.cursor_visual();
+        let target = i as isize + delta;
+        if target < 0 || target >= rows.len() as isize {
+            return;
+        }
+        self.place(&rows, target as usize, x);
     }
 
     /// Place the cursor at a clicked position (row/col relative to the visible area).
     pub fn click(&mut self, vis_row: usize, vis_col: usize) {
-        let row = (self.scroll + vis_row).min(self.lines.len() - 1);
-        self.row = row;
-        // Map display column to char index.
-        let mut w = 0;
-        let mut idx = 0;
-        for c in self.lines[row].chars() {
-            let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-            if w + cw > vis_col {
-                break;
-            }
-            w += cw;
-            idx += 1;
-        }
-        self.col = idx;
+        let rows = self.visual_rows();
+        let i = (self.scroll + vis_row).min(rows.len() - 1);
+        self.place(&rows, i, vis_col);
+        self.follow_cursor = true;
+    }
+
+    /// Scroll the view by `delta` display rows without moving the cursor (mouse wheel). The view
+    /// stays put until the cursor moves or the text changes.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let n = self.visual_rows().len();
+        self.scroll = (self.scroll as isize + delta).clamp(0, n.saturating_sub(1) as isize) as usize;
+        self.follow_cursor = false;
+    }
+
+    /// Whether the cursor's display row is within the `height` rows shown.
+    pub fn cursor_in_view(&self, height: usize) -> bool {
+        let (row, _) = self.cursor_visual();
+        row >= self.scroll && row < self.scroll + height
     }
 
     pub fn ensure_visible(&mut self, height: usize) {
         let h = height.max(1);
-        if self.row < self.scroll {
-            self.scroll = self.row;
-        } else if self.row >= self.scroll + h {
-            self.scroll = self.row + 1 - h;
+        let (row, _) = self.cursor_visual();
+        let total = self.visual_rows().len();
+        // Don't leave blank rows at the bottom (wheel past the end, or the box got wider).
+        self.scroll = self.scroll.min(total.saturating_sub(h));
+        if !self.follow_cursor {
+            return;
+        }
+        if row < self.scroll {
+            self.scroll = row;
+        } else if row >= self.scroll + h {
+            self.scroll = row + 1 - h;
         }
     }
 
     pub fn cursor_col_width(&self) -> usize {
-        let line = &self.lines[self.row];
-        line[..byte_idx(line, self.col)].width()
+        self.cursor_visual().1
     }
 }
 
@@ -376,6 +498,58 @@ mod tests {
         t.handle_key(&key(KeyCode::Backspace));
         assert_eq!(t.text(), "hélloworld");
         assert_eq!(t.col, 5);
+    }
+
+    #[test]
+    fn wraps_at_spaces_and_splits_long_words() {
+        assert_eq!(wrap_line("", 5), [(0, 0)]);
+        assert_eq!(wrap_line("abc def ghi", 0), [(0, 11)]);
+        // "abc " | "def " | "ghi"
+        assert_eq!(wrap_line("abc def ghi", 6), [(0, 4), (4, 8), (8, 11)]);
+        // Exactly fits, trailing space kept on the row.
+        assert_eq!(wrap_line("abc def ghi", 7), [(0, 8), (8, 11)]);
+        assert_eq!(wrap_line("abcdefghij", 4), [(0, 4), (4, 8), (8, 10)]);
+        assert_eq!(wrap_line("ab    cd", 3), [(0, 6), (6, 8)]);
+    }
+
+    #[test]
+    fn cursor_moves_by_display_row() {
+        let mut t = TextArea { wrap_width: 6, ..Default::default() };
+        t.set_text("abc def ghi\nxy");
+        // The cursor is at the end of "xy".
+        assert_eq!(t.cursor_visual(), (3, 2));
+        t.handle_key(&key(KeyCode::Up));
+        assert_eq!((t.row, t.col), (0, 10));
+        assert_eq!(t.cursor_visual(), (2, 2));
+        t.handle_key(&key(KeyCode::Up));
+        assert_eq!((t.row, t.col), (0, 6));
+        // At a wrap point the cursor belongs to the next row.
+        t.col = 4;
+        assert_eq!(t.cursor_visual(), (1, 0));
+        // Clicking past a row's end stays on that row.
+        t.click(0, 20);
+        assert_eq!((t.row, t.col), (0, 3));
+        t.click(2, 20);
+        assert_eq!((t.row, t.col), (0, 11));
+        // Scrolling follows display rows.
+        t.row = 1;
+        t.col = 0;
+        t.ensure_visible(2);
+        assert_eq!(t.scroll, 2);
+        // Wheel scrolling moves away from the cursor and stays there...
+        t.scroll_by(-2);
+        t.ensure_visible(2);
+        assert_eq!(t.scroll, 0);
+        assert!(!t.cursor_in_view(2));
+        // ...but not past the end...
+        t.scroll_by(10);
+        t.ensure_visible(2);
+        assert_eq!(t.scroll, 2);
+        // ...until the cursor moves, which brings it back into view.
+        t.scroll_by(-2);
+        t.handle_key(&key(KeyCode::Up));
+        t.ensure_visible(2);
+        assert!(t.cursor_in_view(2));
     }
 
     #[test]

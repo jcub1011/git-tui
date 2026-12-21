@@ -42,8 +42,27 @@ impl App {
             MenuItem::new("Add Existing Clone (Folder Picker)…", Action::AddExistingBrowse),
             MenuItem::sep(),
             MenuItem::new("Refresh All", Action::Refresh),
+            MenuItem::new("AI Settings…", Action::OpenAiSettings),
         ];
         self.push_menu("Repos", x, y, items);
+    }
+
+    // ----- Commit message -----
+
+    pub fn message_menu(&mut self, x: u16, y: u16) {
+        let Some(v) = &self.view else { return };
+        let mut items = Vec::new();
+        if v.ai_pending {
+            items.push(MenuItem::new("Cancel Generation", Action::AiCancel));
+        } else {
+            items.push(MenuItem::new("Generate Commit Message", Action::AiCommitMessage));
+        }
+        if v.message_backup.is_some() {
+            items.push(MenuItem::new("Restore Previous Message", Action::AiUndo));
+        }
+        items.push(MenuItem::sep());
+        items.push(MenuItem::new("AI Settings…", Action::OpenAiSettings));
+        self.push_menu("Commit Message", x, y, items);
     }
 
     pub fn tree_menu(&mut self, idx: usize, x: u16, y: u16) {

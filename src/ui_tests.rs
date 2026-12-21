@@ -1516,3 +1516,360 @@ fn restart_shows_the_cached_repo_until_fresh_reads_land() {
     drop(h);
     assert!(!snapshot.exists());
 }
+
+/// A one-shot OpenAI-compatible server on localhost. Answers `reply` and hands back the request.
+fn fake_chat_server(reply: &str) -> (String, std::thread::JoinHandle<String>) {
+    fake_server(serde_json::json!({ "choices": [{ "message": { "content": reply }, "finish_reason": "stop" }] }))
+}
+
+/// A one-shot HTTP server on localhost that answers any request with `body` as JSON and hands
+/// back the request it got.
+fn fake_server(body: serde_json::Value) -> (String, std::thread::JoinHandle<String>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = body.to_string();
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(stream);
+        let mut head = String::new();
+        let mut len = 0;
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = v.trim().parse().unwrap();
+            }
+            head.push_str(&line);
+            if line == "\r\n" {
+                break;
+            }
+        }
+        let mut req = vec![0; len];
+        r.read_exact(&mut req).unwrap();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        r.get_mut().write_all(resp.as_bytes()).unwrap();
+        format!("{head}{}", String::from_utf8_lossy(&req))
+    });
+    (base, handle)
+}
+
+fn wait_for_ai(h: &mut Harness) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while h.app.view.as_ref().unwrap().ai_pending {
+        if let Ok(ev) = h.rx.recv_timeout(Duration::from_millis(100))
+            && !matches!(ev, AppEvent::FsChanged(_))
+        {
+            h.app.handle_event(ev);
+        }
+        assert!(Instant::now() < deadline, "generation did not finish");
+    }
+    h.draw();
+}
+
+#[test]
+fn generate_commit_message_with_ai() {
+    use crate::config::AiProvider;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    h.key(KeyCode::Char('S'));
+    h.settle();
+
+    // Nothing to do without staged changes is covered by the guard; here everything is staged.
+    let (base, server) = fake_chat_server("```\nUpdate a and b\n\nBump both files to 2.\n```");
+    h.app.config.ai.provider = AiProvider::OpenaiCompatible;
+    h.app.config.ai.openai.base_url = base;
+    h.app.config.ai.openai.model = "test-model".into();
+    h.app.config.ai.openai.api_key_env = String::new();
+
+    // A typed hint goes along with the request and is restorable afterwards.
+    h.key(KeyCode::Char('c'));
+    for ch in "bump".chars() {
+        h.key(KeyCode::Char(ch));
+    }
+    h.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    assert!(h.app.view.as_ref().unwrap().ai_pending);
+    let screen = h.draw();
+    assert!(screen.contains("Generating a commit message with openai-compatible"), "{screen}");
+    assert!(screen.contains("✕ Cancel") && !screen.contains("Generate "), "{screen}");
+    // While generating, the box is read-only and nothing can be committed or amended.
+    h.key(KeyCode::Char('x'));
+    h.key(KeyCode::Backspace);
+    h.key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    h.key_mod(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let v = h.app.view.as_ref().unwrap();
+    assert_eq!(v.message.text(), "bump");
+    assert!(!v.amend);
+    assert!(h.app.running.is_empty(), "commit must not start");
+    wait_for_ai(&mut h);
+
+    let request = server.join().unwrap();
+    assert!(request.starts_with("POST /v1/chat/completions"), "{request}");
+    assert!(!request.to_ascii_lowercase().contains("authorization:"), "no key configured: {request}");
+    for needle in ["test-model", "bump", "a.txt", "+2"] {
+        assert!(request.contains(needle), "request lacks {needle:?}: {request}");
+    }
+    let v = h.app.view.as_ref().unwrap();
+    assert_eq!(v.message.text(), "Update a and b\n\nBump both files to 2.");
+    let screen = h.draw();
+    assert!(screen.contains("Generate "), "{screen}");
+
+    // Ctrl+Z puts the hint back.
+    h.key_mod(KeyCode::Char('z'), KeyModifiers::CONTROL);
+    assert_eq!(h.app.view.as_ref().unwrap().message.text(), "bump");
+
+    // ✕ Cancel stops a generation: the box is editable again and its late result is dropped.
+    let hung = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    h.app.config.ai.openai.base_url = format!("http://{}/v1", hung.local_addr().unwrap());
+    h.key_mod(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    assert!(h.app.view.as_ref().unwrap().ai_pending);
+    h.click_hit(Hit::Button(crate::ui::hit::Button::AiGenerate), MouseButton::Left);
+    assert!(!h.app.view.as_ref().unwrap().ai_pending);
+    let screen = h.draw();
+    assert!(screen.contains("✨") && !screen.contains("✕ Cancel"), "{screen}");
+    h.key(KeyCode::Char('!'));
+    assert_eq!(h.app.view.as_ref().unwrap().message.text(), "bump!");
+    h.key(KeyCode::Backspace);
+
+    // A result for a canceled (older) generation is dropped.
+    let v = h.app.view.as_mut().unwrap();
+    v.ai_gen += 1;
+    let (epoch, stale) = (v.epoch, v.ai_gen - 1);
+    h.app.handle_event(AppEvent::Job(crate::event::JobMsg::AiCommitMessage {
+        epoch,
+        ai_gen: stale,
+        result: Ok(crate::ai::commit::Generated { message: "stale".into(), note: None }),
+    }));
+    assert_eq!(h.app.view.as_ref().unwrap().message.text(), "bump");
+}
+
+#[test]
+fn ai_settings_form_swaps_provider_fields() {
+    use crate::config::AiProvider;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    h.app.dispatch(crate::app::actions::Action::OpenAiSettings);
+    let Some(Modal::Form(f)) = h.app.modals.last_mut() else { panic!("form not open") };
+    assert_eq!(f.value(0), "claude-cli");
+    // Switch to anthropic: its default model appears.
+    f.fields[0].input.set("anthropic");
+    crate::app::App::form_changed(f);
+    assert_eq!(f.value(1), "haiku");
+    // Switch to openai-compatible and fill it in.
+    f.fields[0].input.set("openai-compatible");
+    crate::app::App::form_changed(f);
+    f.fields[1].input.set("llama3");
+    f.fields[2].input.set("");
+    f.fields[3].input.set("http://localhost:11434/v1");
+    let screen = h.draw();
+    assert!(screen.contains("AI Settings"), "{screen}");
+    h.key(KeyCode::Enter);
+    let ai = &h.app.config.ai;
+    assert_eq!(ai.provider, AiProvider::OpenaiCompatible);
+    assert_eq!(ai.openai.model, "llama3");
+    assert_eq!(ai.openai.base_url, "http://localhost:11434/v1");
+    assert_eq!(ai.anthropic.model, "haiku");
+    // Saved to disk.
+    let saved = crate::config::Config::load(&t.path().join("cfg").join("config.toml")).unwrap();
+    assert_eq!(saved.ai, *ai);
+}
+
+fn settings_form(h: &mut Harness) -> &mut crate::app::modal::Form {
+    match h.app.modals.last_mut() {
+        Some(Modal::Form(f)) => f,
+        _ => panic!("form not open"),
+    }
+}
+
+#[test]
+fn ai_settings_dropdowns_and_provider_fields() {
+    use crate::ui::hit::ModalHit;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    h.app.dispatch(crate::app::actions::Action::OpenAiSettings);
+
+    // claude-cli needs neither a key nor a URL.
+    let screen = h.draw();
+    assert!(screen.contains("Provider") && screen.contains("▾"), "{screen}");
+    assert!(!screen.contains("Base URL") && !screen.contains("API key"), "{screen}");
+
+    // Keyboard: Down opens the provider list on the current value; Down + Enter picks the next.
+    h.key(KeyCode::Down);
+    let screen = h.draw();
+    assert!(screen.contains("openai-compatible"), "{screen}");
+    h.key(KeyCode::Down);
+    h.key(KeyCode::Enter);
+    let f = settings_form(&mut h);
+    assert_eq!(f.value(0), "anthropic");
+    assert!(f.dropdown.is_none());
+    assert_eq!(f.value(1), "haiku");
+    let screen = h.draw();
+    assert!(screen.contains("API key") && !screen.contains("Base URL"), "{screen}");
+    // The Anthropic model list is the aliases only, with nothing to fetch.
+    assert_eq!(settings_form(&mut h).fields[1].options, crate::ai::ALIASES);
+    assert!(settings_form(&mut h).fields[1].options_note.is_none());
+    assert!(h.app.ai_models.is_empty());
+
+    // Typing in the model field filters its list; Enter picks the match.
+    h.key(KeyCode::Tab);
+    for _ in 0.."haiku".len() {
+        h.key(KeyCode::Backspace);
+    }
+    for c in "son".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    let f = settings_form(&mut h);
+    assert_eq!(f.filtered_options(1), ["sonnet"]);
+    assert!(f.dropdown.is_some());
+    h.key(KeyCode::Enter);
+    let f = settings_form(&mut h);
+    assert_eq!(f.value(1), "sonnet");
+    // A custom model can still be typed and kept.
+    f.fields[1].input.set("claude-custom-1");
+    // Esc closes only the list.
+    h.key(KeyCode::Down);
+    assert!(settings_form(&mut h).dropdown.is_some());
+    h.key(KeyCode::Esc);
+    let f = settings_form(&mut h);
+    assert!(f.dropdown.is_none());
+    assert_eq!(f.value(1), "claude-custom-1");
+
+    // Mouse: ▾ then a row picks openai-compatible, which shows the URL too.
+    h.click_hit(Hit::Modal(ModalHit::DropToggle(0)), MouseButton::Left);
+    h.click_hit(Hit::Modal(ModalHit::Option(2)), MouseButton::Left);
+    let f = settings_form(&mut h);
+    assert_eq!(f.value(0), "openai-compatible");
+    let screen = h.draw();
+    assert!(screen.contains("Base URL") && screen.contains("API key"), "{screen}");
+
+    // The model list comes from the server once the Model dropdown opens.
+    let (base, server) = fake_server(serde_json::json!({ "data": [{ "id": "qwen3:8b" }, { "id": "llama3.2" }] }));
+    let f = settings_form(&mut h);
+    f.fields[2].input.set("");
+    f.fields[3].input.set(&base);
+    h.click_hit(Hit::Modal(ModalHit::DropToggle(1)), MouseButton::Left);
+    let request = server.join().unwrap();
+    assert!(request.starts_with("GET /v1/models"), "{request}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while settings_form(&mut h).fields[1].options.is_empty() {
+        if let Ok(ev) = h.rx.recv_timeout(Duration::from_millis(100))
+            && !matches!(ev, AppEvent::FsChanged(_))
+        {
+            h.app.handle_event(ev);
+        }
+        assert!(Instant::now() < deadline, "model list did not arrive");
+    }
+    let screen = h.draw();
+    assert!(screen.contains("llama3.2") && screen.contains("qwen3:8b"), "{screen}");
+    assert_eq!(settings_form(&mut h).fields[1].options, ["llama3.2", "qwen3:8b"]);
+    h.click_hit(Hit::Modal(ModalHit::Option(0)), MouseButton::Left);
+    h.key(KeyCode::Enter);
+    let ai = &h.app.config.ai;
+    assert_eq!(ai.openai.model, "llama3.2");
+    assert_eq!(ai.anthropic.model, "claude-custom-1");
+}
+
+#[test]
+fn commit_message_wraps_to_the_box() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    let words: Vec<String> = (0..40).map(|i| format!("w{i:02}")).collect();
+    let body = words.join(" ");
+    h.key(KeyCode::Char('c'));
+    h.app.view.as_mut().unwrap().message.set_text(&format!("Subject\n\n{body}"));
+    let screen = h.draw();
+    // Every word is on screen (wrapped onto several rows), none cut at the pane edge.
+    for w in &words {
+        assert!(screen.contains(w.as_str()), "{w} missing:\n{screen}");
+    }
+    let v = h.app.view.as_ref().unwrap();
+    assert!(v.message.visual_rows().len() > 3, "body should wrap");
+    // The cursor (at the end of the text) is drawn on the last wrapped row.
+    let (row, x) = v.message.cursor_visual();
+    assert_eq!(row, v.message.visual_rows().len() - 1);
+    assert!(x <= v.message.wrap_width);
+    // The text itself keeps its own line breaks.
+    assert_eq!(v.message.text(), format!("Subject\n\n{body}"));
+}
+
+#[test]
+fn commit_message_scrolls_with_the_wheel() {
+    use crate::ui::hit::Pane;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    let lines: Vec<String> = (0..60).map(|i| format!("line{i:02}")).collect();
+    h.key(KeyCode::Char('c'));
+    h.app.view.as_mut().unwrap().message.set_text(&lines.join("\n"));
+    let screen = h.draw();
+    // The cursor is at the end, so the end shows first.
+    assert!(screen.contains("line59") && !screen.contains("line00"), "{screen}");
+    let r = h.app.hits.rect_of(Hit::Pane(Pane::Message)).unwrap();
+    // Wheel all the way to the top: the view stays there even though the cursor is at the end.
+    for _ in 0..80 {
+        mouse_at(&mut h, MouseEventKind::ScrollUp, r.x + 1, r.y + 1);
+    }
+    let screen = h.draw();
+    assert!(screen.contains("line00") && !screen.contains("line59"), "{screen}");
+    assert_eq!(h.app.view.as_ref().unwrap().message.scroll, 0);
+    // And back down to the end, without scrolling past it.
+    for _ in 0..80 {
+        mouse_at(&mut h, MouseEventKind::ScrollDown, r.x + 1, r.y + 1);
+    }
+    let screen = h.draw();
+    assert!(screen.contains("line59") && !screen.contains("line00"), "{screen}");
+    let v = h.app.view.as_ref().unwrap();
+    assert_eq!(v.message.scroll + r.height as usize, 60, "the last row sits at the bottom");
+    // Typing brings the view back to the cursor.
+    for _ in 0..80 {
+        mouse_at(&mut h, MouseEventKind::ScrollUp, r.x + 1, r.y + 1);
+    }
+    h.key(KeyCode::Char('!'));
+    assert!(h.draw().contains("line59!"));
+}
+
+#[test]
+fn commit_message_box_resizes_vertically() {
+    use crate::ui::hit::Split;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    let message_top = |h: &Harness| h.app.hits.rect_of(Hit::Splitter(Split::Message)).unwrap();
+    let wip = h.app.areas.wip;
+    let bottom = wip.y + wip.height;
+    let start = message_top(&h);
+    assert_eq!(bottom - start.y, crate::config::DEFAULT_MESSAGE_HEIGHT);
+
+    // Drag the title row up: the box grows by the same amount and the file lists shrink.
+    let x = start.x + 2;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), x, start.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), x, start.y - 6);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), x, start.y - 6);
+    assert_eq!(h.app.config.ui.message_height, crate::config::DEFAULT_MESSAGE_HEIGHT + 6);
+    assert_eq!(message_top(&h).y, start.y - 6);
+    let text = h.app.hits.rect_of(Hit::Pane(crate::ui::hit::Pane::Message)).unwrap();
+    assert_eq!(text.height, crate::config::DEFAULT_MESSAGE_HEIGHT + 6 - 2, "title and button rows excluded");
+    // Saved with the other layout settings.
+    let saved = crate::config::Config::load(&t.path().join("cfg").join("config.toml")).unwrap();
+    assert_eq!(saved.ui.message_height, crate::config::DEFAULT_MESSAGE_HEIGHT + 6);
+
+    // Dragging past either end stops at a usable size. (Forget the last click, or pressing the
+    // same spot again so soon is a double-click.)
+    h.app.last_click = None;
+    let top = message_top(&h);
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), x, top.y);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), x, 0);
+    assert_eq!(bottom - message_top(&h).y, wip.height - 2, "file lists keep two rows");
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), x, bottom + 5);
+    assert_eq!(h.app.config.ui.message_height, crate::ui::detail::MIN_MESSAGE_HEIGHT);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), x, bottom + 5);
+
+    // Double-click restores the default.
+    h.app.last_click = None;
+    let top = message_top(&h);
+    h.click_hit(Hit::Splitter(Split::Message), MouseButton::Left);
+    h.click_hit(Hit::Splitter(Split::Message), MouseButton::Left);
+    assert_eq!(h.app.config.ui.message_height, crate::config::DEFAULT_MESSAGE_HEIGHT);
+    assert_ne!(message_top(&h).y, top.y);
+}

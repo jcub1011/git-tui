@@ -32,6 +32,9 @@ pub enum FormKind {
     Alias(AliasTarget),
     /// Edit the branch patterns listed first in the branch trees.
     PriorityBranches,
+    /// Choose the AI provider and model. Holds the settings being edited: the model and key
+    /// fields show the values of `provider`, and switching provider swaps them.
+    AiSettings(Box<crate::config::AiConfig>),
     CloneNew,
     AddExisting,
     Locate(PathBuf),
@@ -125,6 +128,13 @@ pub enum Action {
     DiffClose,
     Commit,
     ToggleAmend,
+    /// Generate a commit message from the staged changes with the configured AI provider.
+    AiCommitMessage,
+    /// Stop waiting for a generation in progress (its result is dropped).
+    AiCancel,
+    /// Put back the message the last generation replaced.
+    AiUndo,
+    OpenAiSettings,
     StageSelected,
     UnstageSelected,
     StageAll,
@@ -286,6 +296,10 @@ impl App {
             }
             Action::Commit => self.commit(),
             Action::ToggleAmend => self.toggle_amend(),
+            Action::AiCommitMessage => self.generate_commit_message(),
+            Action::AiCancel => self.cancel_ai(),
+            Action::AiUndo => self.undo_ai(),
+            Action::OpenAiSettings => self.open_ai_settings(),
             Action::StageSelected => self.stage_selected(true),
             Action::UnstageSelected => self.stage_selected(false),
             Action::StageAll => self.stage_all(true),
@@ -544,8 +558,18 @@ impl App {
         }
     }
 
+    /// While a commit message is being generated the message is read-only and can't be
+    /// committed. Returns true (after telling the user) when that is the case.
+    pub fn ai_busy(&mut self) -> bool {
+        let busy = self.view.as_ref().is_some_and(|v| v.ai_pending);
+        if busy {
+            self.toast_info("Generating a commit message… (Esc or ✕ Cancel stops it)");
+        }
+        busy
+    }
+
     fn commit(&mut self) {
-        if self.status_is_stale() {
+        if self.ai_busy() || self.status_is_stale() {
             return;
         }
         let Some(v) = &self.view else { return };
@@ -564,7 +588,57 @@ impl App {
         self.run_op(op, path, After::ClearMessage);
     }
 
+    fn generate_commit_message(&mut self) {
+        let Some(v) = &self.view else { return };
+        if v.ai_pending {
+            self.toast_info("Already generating a commit message…");
+            return;
+        }
+        if !v.amend && v.status.staged.is_empty() {
+            if self.status_is_stale() {
+                return;
+            }
+            self.toast_err("Nothing is staged");
+            return;
+        }
+        let cfg = self.config.ai.clone();
+        let Some(v) = &mut self.view else { return };
+        v.ai_gen += 1;
+        v.ai_pending = true;
+        let (epoch, ai_gen) = (v.epoch, v.ai_gen);
+        let req = crate::ai::commit::CommitRequest { repo: v.path.clone(), amend: v.amend, hint: v.message.text() };
+        self.toast_info(format!("Generating a commit message with {}…", crate::ai::describe(&cfg)));
+        self.spawn(move || {
+            let result = crate::ai::commit::generate(&cfg, &req).map_err(|e| format!("{e:#}"));
+            crate::event::JobMsg::AiCommitMessage { epoch, ai_gen, result }
+        });
+    }
+
+    fn cancel_ai(&mut self) {
+        let Some(v) = &mut self.view else { return };
+        if v.ai_pending {
+            v.ai_gen += 1;
+            v.ai_pending = false;
+            self.toast_info("Commit message generation canceled");
+        }
+    }
+
+    fn undo_ai(&mut self) {
+        if self.ai_busy() {
+            return;
+        }
+        let Some(v) = &mut self.view else { return };
+        if let Some(prev) = v.message_backup.take() {
+            v.message.set_text(&prev);
+            self.toast_info("Restored the previous message");
+        }
+    }
+
     fn toggle_amend(&mut self) {
+        // Amend changes what the message is generated from.
+        if self.ai_busy() {
+            return;
+        }
         let Some(v) = &mut self.view else { return };
         v.amend = !v.amend;
         if v.amend && v.message.is_blank() {

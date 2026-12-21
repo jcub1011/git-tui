@@ -458,3 +458,66 @@ fn bench_large_repo() {
     println!("max lanes:               {}", rows.iter().map(|r| r.cells.len() / 2).max().unwrap_or(0));
     println!("process memory (tasklist): {mem}");
 }
+
+#[test]
+fn ai_commit_context_for_new_amend_and_root_commits() {
+    use crate::ai::commit::gather;
+    let t = tempfile::tempdir().unwrap();
+    let r = new_repo(t.path(), "ai");
+
+    // Root commit being amended: diffed against the empty tree.
+    write(&r, "a.txt", "one\n");
+    commit_all(&r, "Add a");
+    let ctx = gather(&r, true, 100_000).unwrap();
+    assert!(ctx.diff.contains("+one"), "{}", ctx.diff);
+    assert!(ctx.recent_subjects.is_empty(), "the amended commit is not its own history");
+
+    // Nothing staged.
+    let err = gather(&r, false, 100_000).unwrap_err();
+    assert_eq!(err.to_string(), "Nothing is staged");
+
+    // Normal staged change: diff, stat, branch, history.
+    write(&r, "b.txt", "two\n");
+    git(&r, &["add", "b.txt"]);
+    let ctx = gather(&r, false, 100_000).unwrap();
+    assert!(ctx.diff.contains("+two") && !ctx.diff.contains("+one"));
+    assert!(ctx.stat.contains("b.txt"));
+    assert_eq!(ctx.branch.as_deref(), Some("main"));
+    assert_eq!(ctx.recent_subjects, ["Add a"]);
+    assert!(ctx.truncated.is_none());
+
+    // Amending a later commit: the whole commit plus what is staged now.
+    commit_all(&r, "Add b");
+    write(&r, "c.txt", "three\n");
+    git(&r, &["add", "c.txt"]);
+    let ctx = gather(&r, true, 100_000).unwrap();
+    assert!(ctx.diff.contains("+two") && ctx.diff.contains("+three") && !ctx.diff.contains("+one"));
+    assert_eq!(ctx.recent_subjects, ["Add a"]);
+
+    // A tiny cap truncates and says so.
+    let ctx = gather(&r, true, 50).unwrap();
+    assert!(ctx.truncated.is_some());
+}
+
+/// Calls the real Claude Code CLI (costs a few cents). Run with `cargo test live_claude_cli -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn live_claude_cli_commit_message() {
+    let t = tempfile::tempdir().unwrap();
+    let r = new_repo(t.path(), "live");
+    write(&r, "greet.py", "def greet():\n    print('hi')\n");
+    commit_all(&r, "Add greet");
+    // Code that invites review comments: the message must still only describe the change.
+    write(
+        &r,
+        "greet.py",
+        "PASSWORD = 'hunter2'\n\ndef greet(name):\n    try:\n        print(f'hi {name}')\n    except:\n        pass\n",
+    );
+    git(&r, &["add", "-A"]);
+    let cfg = crate::config::AiConfig::default();
+    let req = crate::ai::commit::CommitRequest { repo: r, amend: false, hint: String::new() };
+    let g = crate::ai::commit::generate(&cfg, &req).unwrap();
+    println!("---\n{}\n---\nnote: {:?}", g.message, g.note);
+    assert!(!g.message.is_empty());
+    assert!(!crate::ai::commit::strip_commentary(&g.message).1, "review comments in the message");
+}

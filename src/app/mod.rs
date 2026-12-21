@@ -77,8 +77,18 @@ pub struct Areas {
     pub graph: Rect,
     pub detail: Rect,
     pub diff: Rect,
+    /// The Changes pane area shared by the file lists and the commit message box.
+    pub wip: Rect,
     /// History columns from the last draw: (start x, end x exclusive), indexed by `Column`.
     pub history_cols: [Option<(u16, u16)>; 5],
+}
+
+/// A model listing for the AI Settings form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelsState {
+    Loading,
+    Ready(Vec<String>),
+    Failed(String),
 }
 
 pub struct App {
@@ -106,6 +116,8 @@ pub struct App {
     next_op: u64,
     queued: VecDeque<QueuedOp>,
     pub history: VecDeque<String>,
+    /// Model lists fetched for the AI Settings form, by provider and connection settings.
+    pub ai_models: HashMap<crate::ai::ModelsKey, ModelsState>,
     pub toast: Option<(String, bool, Instant)>,
     pub last_summary_sweep: Instant,
     pub spinner: usize,
@@ -153,6 +165,7 @@ impl App {
             next_op: 0,
             queued: VecDeque::new(),
             history: VecDeque::new(),
+            ai_models: HashMap::new(),
             toast: None,
             last_summary_sweep: Instant::now(),
             spinner: 0,
@@ -930,6 +943,7 @@ impl App {
                         && registry::same_path(&v.path, &op.repo)
                     {
                         v.message.clear();
+                        v.message_backup = None;
                         v.amend = false;
                     }
                 }
@@ -1059,6 +1073,42 @@ impl App {
                         d.list.clamp(d.rows.len());
                     }
                     Err(e) => d.error = Some(e),
+                }
+            }
+            JobMsg::AiModels { key, result } => {
+                self.ai_models.insert(
+                    key,
+                    match result {
+                        Ok(list) => ModelsState::Ready(list),
+                        Err(e) => ModelsState::Failed(e),
+                    },
+                );
+                // Show the list in any open AI Settings form.
+                let mut modals = std::mem::take(&mut self.modals);
+                for m in &mut modals {
+                    if let Modal::Form(f) = m {
+                        self.refresh_model_options(f, false);
+                    }
+                }
+                self.modals = modals;
+            }
+            JobMsg::AiCommitMessage { epoch, ai_gen, result } => {
+                let Some(v) = &mut self.view else { return };
+                if v.epoch != epoch || v.ai_gen != ai_gen {
+                    return;
+                }
+                v.ai_pending = false;
+                match result {
+                    Ok(g) => {
+                        v.message_backup = Some(v.message.text());
+                        v.message.set_text(&g.message);
+                        self.focus = Pane::Message;
+                        match g.note {
+                            Some(n) => self.toast_info(format!("Commit message generated. {n} (Ctrl+Z restores)")),
+                            None => self.toast_info("Commit message generated (Ctrl+Z restores the previous text)"),
+                        }
+                    }
+                    Err(e) => self.toast_err(format!("Couldn't generate a commit message: {e}")),
                 }
             }
             JobMsg::AmendMessage { epoch, message } => {

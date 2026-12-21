@@ -7,7 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
-use super::hit::{Button, Hit, Pane};
+use super::hit::{Button, Hit, Pane, Split};
 use super::repos::render_row;
 use super::{
     ACCENT, ADD, AUTHOR, BODY, CONFLICT, DEL_BG, Divider, Emphasis, FAINT, INK, MOD, MUTED, RANGE_BG, RULE, SHA, WHEN,
@@ -71,11 +71,25 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
+/// Smallest commit message box: title row, one text row, button row.
+pub const MIN_MESSAGE_HEIGHT: u16 = 3;
+
+/// The commit message box height for a Changes area `total` rows tall, leaving the file lists
+/// at least two rows.
+pub fn message_height(wanted: u16, total: u16) -> u16 {
+    wanted.max(MIN_MESSAGE_HEIGHT).min(total.saturating_sub(2)).max(MIN_MESSAGE_HEIGHT.min(total))
+}
+
 fn draw_wip(app: &mut App, f: &mut Frame, area: Rect) {
-    let msg_h = 8u16.min(area.height / 2).max(4);
+    app.areas.wip = area;
+    let msg_h = message_height(app.config.ui.message_height, area.height);
     let [list_area, msg_area] = Layout::vertical([Constraint::Min(2), Constraint::Length(msg_h)]).areas(area);
     draw_file_list(app, f, list_area);
     draw_message(app, f, msg_area);
+    // The box's title row resizes it; drawn after so it wins over the file list's last row.
+    if msg_area.height > 0 {
+        app.hits.add(Rect { height: 1, ..msg_area }, Hit::Splitter(Split::Message));
+    }
 }
 
 fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
@@ -297,16 +311,29 @@ fn draw_selection_bar(f: &mut Frame, hits: &mut crate::ui::hit::HitMap, v: &crat
 
 fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     let focused = app.focus == Pane::Message;
+    let spin = super::spin_frame(app.spinner);
+    let provider = crate::ai::describe(&app.config.ai);
     let Some(v) = &mut app.view else { return };
     let staged = v.status.staged.len();
     let amend = v.amend;
+    let ai_pending = v.ai_pending;
+    let mut title = vec![Span::styled(
+        if amend { "Amend Message " } else { "Commit Message " },
+        if focused { super::title_style(true) } else { Style::default().fg(MUTED) },
+    )];
+    if ai_pending {
+        title.push(Span::styled(format!("{spin} Generating… "), Style::default().fg(MOD).add_modifier(Modifier::BOLD)));
+    }
     let block = Block::default()
         .borders(Borders::TOP)
-        .border_style(Style::default().fg(if focused { ACCENT } else { RULE }))
-        .title(Span::styled(
-            if amend { "Amend Message " } else { "Commit Message " },
-            if focused { super::title_style(true) } else { Style::default().fg(MUTED) },
-        ));
+        .border_style(Style::default().fg(if ai_pending {
+            MOD
+        } else if focused {
+            ACCENT
+        } else {
+            RULE
+        }))
+        .title(Line::from(title));
     let inner = block.inner(area);
     f.render_widget(block, area);
     if inner.height < 2 {
@@ -316,41 +343,57 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     app.hits.add(text_area, Hit::Pane(Pane::Message));
 
     let ta = &mut v.message;
+    // Soft-wrap to the box, keeping the last column free for the cursor.
+    ta.wrap_width = text_area.width.saturating_sub(1).max(1) as usize;
     ta.ensure_visible(text_area.height as usize);
-    if ta.is_blank() && !focused {
+    if ai_pending {
+        // Read-only while generating: say what is happening, with the hint (if any) dimmed below.
+        let mut lines = vec![Line::from(Span::styled(
+            format!("{spin} Generating a commit message with {provider}…"),
+            Style::default().fg(MOD).add_modifier(Modifier::BOLD),
+        ))];
+        lines.push(Line::from(Span::styled("Esc or ✕ Cancel stops it.", Style::default().fg(FAINT))));
+        if !ta.is_blank() {
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("Hint:", Style::default().fg(FAINT))));
+            lines.extend(ta.lines.iter().map(|l| Line::from(Span::styled(l.clone(), Style::default().fg(FAINT)))));
+        }
+        f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), text_area);
+    } else if ta.is_blank() && !focused {
         f.render_widget(
             Paragraph::new(Span::styled("Click or press c to write a message…", Style::default().fg(FAINT))),
             text_area,
         );
     } else {
+        // Subject past 72 characters (counted on the whole line, across wrapped rows) is
+        // highlighted; the subject is what the history shows, so it is brighter than the body.
+        const SUBJECT_LIMIT: usize = 72;
         let lines: Vec<Line> = ta
-            .lines
-            .iter()
+            .visual_rows()
+            .into_iter()
             .skip(ta.scroll)
             .take(text_area.height as usize)
-            .enumerate()
-            .map(|(i, l)| {
-                // Subject line longer than 72 columns is highlighted past the limit.
-                if i + ta.scroll == 0 && l.width() > 72 {
-                    let cut: String = l.chars().take(72).collect();
-                    let rest: String = l.chars().skip(72).collect();
-                    Line::from(vec![
-                        Span::styled(cut, Style::default().fg(INK)),
-                        Span::styled(rest, Style::default().fg(MOD).add_modifier(Modifier::UNDERLINED)),
-                    ])
-                } else if i + ta.scroll == 0 {
-                    // The subject line is what the history shows; the body is secondary.
-                    Line::from(Span::styled(l.clone(), Style::default().fg(INK)))
-                } else {
-                    Line::from(Span::styled(l.clone(), Style::default().fg(BODY)))
+            .map(|r| {
+                let text = ta.row_text(r);
+                if r.line != 0 {
+                    return Line::from(Span::styled(text, Style::default().fg(BODY)));
                 }
+                let ok = SUBJECT_LIMIT.saturating_sub(r.start).min(r.end - r.start);
+                let cut: String = text.chars().take(ok).collect();
+                let rest: String = text.chars().skip(ok).collect();
+                let mut spans = vec![Span::styled(cut, Style::default().fg(INK))];
+                if !rest.is_empty() {
+                    spans.push(Span::styled(rest, Style::default().fg(MOD).add_modifier(Modifier::UNDERLINED)));
+                }
+                Line::from(spans)
             })
             .collect();
         f.render_widget(Paragraph::new(lines), text_area);
     }
-    if focused {
+    // No cursor while it is scrolled out of view.
+    if focused && !ai_pending && ta.cursor_in_view(text_area.height as usize) {
         let cx = text_area.x + (ta.cursor_col_width() as u16).min(text_area.width.saturating_sub(1));
-        let cy = text_area.y + (ta.row - ta.scroll) as u16;
+        let cy = text_area.y + (ta.cursor_visual().0.saturating_sub(ta.scroll)) as u16;
         f.set_cursor_position(Position { x: cx, y: cy });
     }
 
@@ -359,17 +402,43 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     let parts = vec![
         (
             commit_label,
-            action_style(if can { Emphasis::Primary(ADD) } else { Emphasis::Disabled }),
+            action_style(if can && !ai_pending { Emphasis::Primary(ADD) } else { Emphasis::Disabled }),
             Some(Hit::Button(Button::Commit)),
         ),
         ("  ".into(), Style::default(), None),
         (
             format!(" {} Amend ", if amend { "☑" } else { "☐" }),
-            action_style(if amend { Emphasis::Tinted(MOD) } else { Emphasis::Quiet }),
+            action_style(if ai_pending {
+                Emphasis::Disabled
+            } else if amend {
+                Emphasis::Tinted(MOD)
+            } else {
+                Emphasis::Quiet
+            }),
             Some(Hit::Button(Button::ToggleAmend)),
         ),
         ("  ".into(), Style::default(), None),
-        (if focused { "Ctrl+S commit · Esc done".into() } else { String::new() }, Style::default().fg(FAINT), None),
+        (
+            if ai_pending { " ✕ Cancel ".into() } else { " ✨ Generate ".into() },
+            action_style(if ai_pending {
+                Emphasis::Tinted(super::DEL)
+            } else if can {
+                Emphasis::Quiet
+            } else {
+                Emphasis::Disabled
+            }),
+            Some(Hit::Button(Button::AiGenerate)),
+        ),
+        ("  ".into(), Style::default(), None),
+        (
+            match (focused, ai_pending) {
+                (true, true) => "Esc cancel".into(),
+                (true, false) => "Ctrl+S commit · Ctrl+G generate · Esc done".into(),
+                _ => String::new(),
+            },
+            Style::default().fg(FAINT),
+            None,
+        ),
     ];
     draw_spans(f, &mut app.hits, btn_row.x, btn_row.y, btn_row.x + btn_row.width, &parts);
 }
