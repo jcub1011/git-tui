@@ -139,6 +139,9 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if v.graph.offset + h > len {
         v.graph.offset = len.saturating_sub(h);
     }
+    // The scrollbar runs beside the rows only; the header and every column give up its column.
+    let body = super::scroll::vbar(f, &mut app.hits, body, len, v.graph.offset, h, super::hit::ScrollTarget::Graph);
+    let inner = Rect { width: body.width, ..inner };
 
     let width = inner.width as usize;
     let lanes = v.max_lanes.clamp(1, MAX_LANES);

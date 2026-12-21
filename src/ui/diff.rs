@@ -104,6 +104,8 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if d.list.offset + h > d.rows.len() {
         d.list.offset = d.rows.len().saturating_sub(h);
     }
+    let inner =
+        super::scroll::vbar(f, &mut app.hits, inner, d.rows.len(), d.list.offset, h, super::hit::ScrollTarget::Diff);
     let num_w = diff
         .hunks
         .iter()

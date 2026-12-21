@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use unicode_width::UnicodeWidthStr;
 
 use super::hit::{Button, Hit, Pane, Split};
@@ -221,17 +221,14 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
         .collect();
     f.render_widget(Paragraph::new(lines), msg_area);
     if overflow && msg_h > 0 {
-        let mut state = ScrollbarState::new(v.commit_msg_max + 1).position(scroll).viewport_content_length(msg_h);
-        f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .thumb_symbol("┃")
-                .track_style(Style::default().fg(RULE))
-                .thumb_style(Style::default().fg(FAINT)),
+        super::scroll::vbar(
+            f,
+            &mut app.hits,
             msg_area,
-            &mut state,
+            rows.len(),
+            scroll,
+            msg_h,
+            super::hit::ScrollTarget::CommitMessage,
         );
     }
     app.areas.commit_msg = msg_area;
@@ -277,6 +274,15 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
     if v.detail_list.offset + h > len {
         v.detail_list.offset = len.saturating_sub(h);
     }
+    let area = super::scroll::vbar(
+        f,
+        &mut app.hits,
+        area,
+        len,
+        v.detail_list.offset,
+        h,
+        super::hit::ScrollTarget::DetailFiles,
+    );
     let w = area.width as usize;
     let mut buttons: Vec<(Rect, Hit)> = Vec::new();
     // With several files selected, the background shows what is selected (so toggling the row
@@ -473,8 +479,24 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
     app.hits.add(text_area, Hit::Pane(Pane::Message));
 
     let ta = &mut v.message;
-    // Soft-wrap to the box, keeping the last column free for the cursor.
+    // Soft-wrap to the box, keeping the last column free for the cursor. When the text overflows
+    // while being edited, a scrollbar takes one more column.
     ta.wrap_width = text_area.width.saturating_sub(1).max(1) as usize;
+    let editing = !ai_pending && !(ta.is_blank() && !focused);
+    let mut text_area = text_area;
+    if editing && ta.visual_rows().len() > text_area.height as usize && text_area.width > 2 {
+        ta.wrap_width = text_area.width.saturating_sub(2).max(1) as usize;
+        ta.ensure_visible(text_area.height as usize);
+        text_area = super::scroll::vbar(
+            f,
+            &mut app.hits,
+            text_area,
+            ta.visual_rows().len(),
+            ta.scroll,
+            text_area.height as usize,
+            super::hit::ScrollTarget::MessageEditor,
+        );
+    }
     ta.ensure_visible(text_area.height as usize);
     if ai_pending {
         // Read-only while generating: say what is happening, with the hint (if any) dimmed below.

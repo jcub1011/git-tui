@@ -74,6 +74,15 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if v.refs_list.offset + h > v.ref_rows.len() {
         v.refs_list.offset = v.ref_rows.len().saturating_sub(h);
     }
+    let inner = super::scroll::vbar(
+        f,
+        &mut app.hits,
+        inner,
+        v.ref_rows.len(),
+        v.refs_list.offset,
+        h,
+        super::hit::ScrollTarget::Refs,
+    );
     let w = inner.width as usize;
     for (vis, idx) in (v.refs_list.offset..v.ref_rows.len()).take(h).enumerate() {
         let rect = Rect { x: inner.x, y: inner.y + vis as u16, width: inner.width, height: 1 };

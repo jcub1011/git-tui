@@ -45,6 +45,15 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if app.tree_list.offset + h > app.tree_rows.len() {
         app.tree_list.offset = app.tree_rows.len().saturating_sub(h);
     }
+    let inner = super::scroll::vbar(
+        f,
+        &mut app.hits,
+        inner,
+        app.tree_rows.len(),
+        app.tree_list.offset,
+        h,
+        super::hit::ScrollTarget::Repos,
+    );
     let active = app.view.as_ref().map(|v| v.path.clone());
     let w = inner.width as usize;
 

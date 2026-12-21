@@ -2225,3 +2225,117 @@ fn commit_view_file_list_resizes_and_takes_spare_rows() {
     assert_eq!(h.app.areas.commit_msg.height, 1);
     assert!(bottom - rule(&h).y - 1 > DEFAULT_COMMIT_FILES_HEIGHT);
 }
+
+#[test]
+fn scrollbars_drag_and_jump() {
+    use crate::app::modal::{LogView, Modal};
+    use crate::ui::hit::ScrollTarget;
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("scroll");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    std::fs::write(repo.join("f.txt"), "x\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for i in 0..60 {
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", &format!("commit {i}")]);
+    }
+    let long: String = (0..200).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(repo.join("f.txt"), long).unwrap();
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    let bar = |h: &Harness, t: ScrollTarget| h.app.hits.bar(t);
+
+    // Content that fits has no scrollbar.
+    assert!(bar(&h, ScrollTarget::Diff).is_none(), "no diff open yet");
+    assert!(bar(&h, ScrollTarget::Repos).is_none(), "one repo fits");
+
+    // History: the bar sits right of every column, and dragging it to the end scrolls there.
+    let g = bar(&h, ScrollTarget::Graph).expect("history overflows");
+    for (_, end) in h.app.areas.history_cols.iter().flatten() {
+        assert!(*end <= g.track.x, "a column runs under the scrollbar");
+    }
+    let start = g.track.y + g.thumb_start() as u16;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), g.track.x, start);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), g.track.x, g.track.y + g.track.height + 5);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), g.track.x, g.track.y + g.track.height + 5);
+    let v = h.app.view.as_ref().unwrap();
+    assert_eq!(v.graph.offset, v.graph_len() - v.graph.height);
+    assert_eq!(v.graph.sel, 0, "scrolling leaves the selection alone");
+
+    // Open the long diff.
+    let row = h
+        .app
+        .view
+        .as_ref()
+        .unwrap()
+        .detail_rows
+        .iter()
+        .position(|r| matches!(r, crate::app::view::DetailRow::File(..)))
+        .unwrap();
+    h.click_hit(Hit::DetailRow(row), MouseButton::Left);
+    h.settle();
+    let diff_state = |h: &Harness| {
+        let d = h.app.view.as_ref().unwrap().diff.as_ref().unwrap();
+        (d.list.offset, d.list.sel, d.rows.len() - d.list.height)
+    };
+    let (_, sel, max) = diff_state(&h);
+    let g = bar(&h, ScrollTarget::Diff).expect("diff overflows");
+
+    // Drag the thumb past the bottom, then back past the top.
+    let start = g.track.y + g.thumb_start() as u16;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), g.track.x, start);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), g.track.x, g.track.y + g.track.height + 5);
+    assert_eq!(diff_state(&h).0, max);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), g.track.x, 0);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), g.track.x, 0);
+    assert_eq!(diff_state(&h).0, 0);
+    assert_eq!(diff_state(&h).1, sel, "scrolling leaves the selection alone");
+
+    // A press on the track below the thumb jumps there.
+    let bottom = g.track.y + g.track.height - 1;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), g.track.x, bottom);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), g.track.x, bottom);
+    assert_eq!(diff_state(&h).0, max);
+
+    // Help: its scrollbar scrolls it and doesn't close it.
+    h.app.dispatch(crate::app::actions::Action::Help);
+    h.draw();
+    let g = bar(&h, ScrollTarget::Help).expect("help overflows");
+    let bottom = g.track.y + g.track.height - 1;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), g.track.x, bottom);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), g.track.x, bottom);
+    match h.app.modals.last() {
+        Some(Modal::Help { offset }) => assert!(*offset > 0),
+        other => panic!("help closed: {other:?}"),
+    }
+    h.key(KeyCode::Esc);
+
+    // Log: dragging to the end turns following back on.
+    let mut lv = LogView::new("Log", None);
+    lv.lines = (0..100).map(|i| format!("output {i}")).collect();
+    lv.done = Some(true);
+    lv.follow = false;
+    h.app.modals.push(Modal::Log(lv));
+    h.draw();
+    let g = bar(&h, ScrollTarget::Log).expect("log overflows");
+    let start = g.track.y + g.thumb_start() as u16;
+    mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), g.track.x, start);
+    mouse_at(&mut h, MouseEventKind::Drag(MouseButton::Left), g.track.x, g.track.y + g.track.height);
+    mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), g.track.x, g.track.y + g.track.height);
+    match h.app.modals.last() {
+        Some(Modal::Log(lv)) => {
+            assert!(lv.follow);
+            assert_eq!(lv.offset, lv.lines.len() - lv.height);
+        }
+        other => panic!("log closed: {other:?}"),
+    }
+}

@@ -61,6 +61,7 @@ impl App {
                 one("Drag to resize · double-click to reset")
             }
             Hit::Splitter(_) => one("Drag to resize"),
+            Hit::Scrollbar(_) => one("Drag to scroll · click the track to jump"),
             Hit::ColumnDivider(Column::Graph) => one("Drag to resize the graph · double-click to fit it to the lanes"),
             Hit::ColumnDivider(_) => one("Drag to resize · double-click to reset"),
             Hit::ColumnHeader(c) => Some(vec![

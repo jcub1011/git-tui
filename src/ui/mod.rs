@@ -8,6 +8,7 @@ pub mod hit;
 pub mod modal;
 pub mod refs;
 pub mod repos;
+pub mod scroll;
 pub mod status;
 pub mod text;
 
@@ -340,6 +341,11 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 pub fn draw(app: &mut App, f: &mut Frame) {
     app.hits.clear();
+    let dragging = match app.drag {
+        Some(crate::app::Drag::Scroll { target, .. }) => Some(target),
+        _ => None,
+    };
+    app.hits.set_dragging_bar(dragging);
     let area = f.area();
     let [main, status_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
     app.areas.main = main;

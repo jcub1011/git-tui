@@ -3,6 +3,8 @@
 
 use ratatui::layout::{Position, Rect};
 
+use super::scroll::BarGeom;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Pane {
     Repos,
@@ -23,6 +25,25 @@ pub enum Split {
     Message,
     /// The rule above the commit view's Changed Files list.
     CommitFiles,
+}
+
+/// A list or text that can be scrolled by dragging its scrollbar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollTarget {
+    Repos,
+    Refs,
+    Graph,
+    /// The file list of the Changes pane or the commit view.
+    DetailFiles,
+    /// The message of the commit shown in the commit view.
+    CommitMessage,
+    Diff,
+    /// The commit message editor.
+    MessageEditor,
+    Log,
+    Help,
+    Import,
+    Azure,
 }
 
 /// Columns of the History pane.
@@ -121,6 +142,8 @@ pub enum Hit {
     DiffRow(usize),
     Button(Button),
     Splitter(Split),
+    /// A scrollbar's track (the thumb included).
+    Scrollbar(ScrollTarget),
     /// A History column header.
     ColumnHeader(Column),
     /// The draggable divider at a History column's resizable edge (the right edge of Graph,
@@ -134,11 +157,35 @@ pub enum Hit {
 #[derive(Debug, Default)]
 pub struct HitMap {
     regions: Vec<(Rect, Hit)>,
+    bars: Vec<(ScrollTarget, BarGeom)>,
+    /// The scrollbar being dragged, set before drawing so its thumb is highlighted.
+    dragging: Option<ScrollTarget>,
 }
 
 impl HitMap {
     pub fn clear(&mut self) {
         self.regions.clear();
+        self.bars.clear();
+    }
+
+    pub fn set_dragging_bar(&mut self, t: Option<ScrollTarget>) {
+        self.dragging = t;
+    }
+
+    pub fn dragging_bar(&self) -> Option<ScrollTarget> {
+        self.dragging
+    }
+
+    /// Register a drawn scrollbar: its track becomes clickable and its geometry is kept for
+    /// turning pointer rows into offsets.
+    pub fn add_bar(&mut self, t: ScrollTarget, g: BarGeom) {
+        self.add(g.track, Hit::Scrollbar(t));
+        self.bars.push((t, g));
+    }
+
+    /// The geometry of a scrollbar drawn in the last frame.
+    pub fn bar(&self, t: ScrollTarget) -> Option<BarGeom> {
+        self.bars.iter().rev().find(|(b, _)| *b == t).map(|(_, g)| *g)
     }
 
     pub fn add(&mut self, r: Rect, h: Hit) {

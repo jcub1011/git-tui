@@ -65,6 +65,11 @@ pub enum Drag {
     DiffSelect,
     /// Drag-selecting a range of files in the staging lists.
     DetailSelect,
+    /// Dragging a scrollbar's thumb; `grab` is the thumb row held, relative to its top.
+    Scroll {
+        target: crate::ui::hit::ScrollTarget,
+        grab: u16,
+    },
 }
 
 /// Rectangles from the last draw, used for splitter math.

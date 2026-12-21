@@ -11,7 +11,7 @@ use super::modal::{AzureFocus, AzurePicker, FieldKind, Modal};
 use super::view::{DetailMode, DiffRow, RefRow};
 use super::{App, Drag};
 use crate::git::ops;
-use crate::ui::hit::{Button, Column, Hit, ModalHit, Pane, Split};
+use crate::ui::hit::{Button, Column, Hit, ModalHit, Pane, ScrollTarget, Split};
 use crate::workspace::tree::TreeRow;
 
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
@@ -951,6 +951,10 @@ impl App {
     }
 
     fn left_click(&mut self, hit: Hit, x: u16, y: u16, double: bool, mods: KeyModifiers) {
+        // Before the modal check: a modal's own scrollbar must not dismiss it.
+        if let Hit::Scrollbar(t) = hit {
+            return self.scrollbar_click(t, y);
+        }
         if !self.modals.is_empty() {
             return self.modal_click(hit, double);
         }
@@ -1073,7 +1077,7 @@ impl App {
                 }
             }
             Hit::Button(b) => self.button(b, x, y),
-            Hit::Modal(_) | Hit::Backdrop => {}
+            Hit::Modal(_) | Hit::Backdrop | Hit::Scrollbar(_) => {}
         }
     }
 
@@ -1385,6 +1389,11 @@ impl App {
                 }
             }
             Some(Drag::Column(c)) => self.drag_column(c, x),
+            Some(Drag::Scroll { target, grab }) => {
+                if let Some(g) = self.hits.bar(target) {
+                    self.set_scroll(target, g.offset_at(y, grab));
+                }
+            }
             Some(Drag::DiffSelect) => {
                 let row = match self.hits.at(x, y) {
                     Some((_, Hit::DiffRow(i))) => Some(i),
@@ -1408,6 +1417,64 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    /// Press on a scrollbar: grab the thumb where it was pressed, or (on the track) jump so the
+    /// thumb's middle is under the pointer. Either way the thumb then follows the drag.
+    fn scrollbar_click(&mut self, target: ScrollTarget, y: u16) {
+        let Some(g) = self.hits.bar(target) else { return };
+        let (start, len) = (g.thumb_start() as u16, g.thumb_len() as u16);
+        let row = y.saturating_sub(g.track.y);
+        let grab = if (start..start + len).contains(&row) {
+            row - start
+        } else {
+            let grab = len / 2;
+            self.set_scroll(target, g.offset_at(y, grab));
+            grab
+        };
+        self.drag = Some(Drag::Scroll { target, grab });
+    }
+
+    /// Scroll a list or text to `offset` (first visible row) without moving its selection or
+    /// cursor, like the mouse wheel.
+    fn set_scroll(&mut self, target: ScrollTarget, offset: usize) {
+        match target {
+            ScrollTarget::Repos => self.tree_list.offset = offset,
+            ScrollTarget::Log | ScrollTarget::Help | ScrollTarget::Import | ScrollTarget::Azure => {
+                match self.modals.last_mut() {
+                    Some(Modal::Log(lv)) if target == ScrollTarget::Log => {
+                        lv.offset = offset;
+                        lv.follow = offset >= lv.lines.len().saturating_sub(lv.height.max(1));
+                    }
+                    Some(Modal::Help { offset: o }) if target == ScrollTarget::Help => *o = offset,
+                    Some(Modal::Import(imp)) if target == ScrollTarget::Import => imp.offset = offset,
+                    Some(Modal::Azure(az)) if target == ScrollTarget::Azure => az.list.offset = offset,
+                    _ => {}
+                }
+            }
+            _ => {
+                let Some(v) = &mut self.view else { return };
+                match target {
+                    ScrollTarget::Refs => v.refs_list.offset = offset,
+                    ScrollTarget::Graph => v.graph.offset = offset,
+                    ScrollTarget::DetailFiles => v.detail_list.offset = offset,
+                    ScrollTarget::CommitMessage => v.commit_msg_scroll = offset,
+                    ScrollTarget::MessageEditor => {
+                        v.message.scroll = offset;
+                        v.message.follow_cursor = false;
+                    }
+                    ScrollTarget::Diff => {
+                        if let Some(d) = &mut v.diff {
+                            d.list.offset = offset;
+                        }
+                    }
+                    _ => {}
+                }
+                if target == ScrollTarget::Graph {
+                    self.maybe_load_more();
+                }
+            }
         }
     }
 

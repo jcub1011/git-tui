@@ -352,6 +352,16 @@ fn draw_log(f: &mut Frame, app: &mut App, area: Rect, lv: &mut crate::app::modal
         lv.offset = max;
     }
     lv.offset = lv.offset.min(max);
+    // The text is inset a column on each side, so the bar fits in the right margin.
+    super::scroll::vbar(
+        f,
+        &mut app.hits,
+        Rect { height: h as u16, ..inner },
+        lv.lines.len(),
+        lv.offset,
+        h,
+        super::hit::ScrollTarget::Log,
+    );
     let lines: Vec<Line> = lv
         .lines
         .iter()
@@ -417,6 +427,15 @@ fn draw_import(f: &mut Frame, app: &mut App, area: Rect, imp: &mut crate::app::m
         );
     } else {
         imp.offset = imp.offset.min(imp.items.len().saturating_sub(h));
+        let inner = super::scroll::vbar(
+            f,
+            &mut app.hits,
+            Rect { height: h as u16, ..inner },
+            imp.items.len(),
+            imp.offset,
+            h,
+            super::hit::ScrollTarget::Import,
+        );
         for (vis, i) in (imp.offset..imp.items.len()).take(h).enumerate() {
             let it = &imp.items[i];
             let row = Rect { x: inner.x, y: inner.y + vis as u16, width: inner.width, height: 1 };
@@ -561,6 +580,15 @@ fn draw_azure(f: &mut Frame, app: &mut App, area: Rect, az: &mut AzurePicker, to
         az.list.clamp(az.rows.len());
         let max_off = az.rows.len().saturating_sub(list.height as usize);
         az.list.offset = az.list.offset.min(max_off);
+        let list = super::scroll::vbar(
+            f,
+            &mut app.hits,
+            list,
+            az.rows.len(),
+            az.list.offset,
+            list.height as usize,
+            super::hit::ScrollTarget::Azure,
+        );
         let proj_w = az.rows.iter().map(|&i| az.repos[i].project.width()).max().unwrap_or(0).min(32);
         for (vis, ri) in (az.list.offset..az.rows.len()).take(list.height as usize).enumerate() {
             let repo = &az.repos[az.rows[ri]];
@@ -690,6 +718,7 @@ const HELP: &[(&str, &str)] = &[
     ("right-click", "context menu everywhere"),
     ("wheel", "scroll the pane under the pointer"),
     ("drag borders", "resize panes"),
+    ("drag scrollbars", "scroll · click the track to jump there"),
     ("drag History │ divider", "resize columns · double-click resets · right-click shows/hides"),
     ("rest the pointer", "tooltip with details (turn off with tooltips = false in config.toml)"),
 ];
@@ -703,6 +732,7 @@ fn draw_help(f: &mut Frame, app: &mut App, area: Rect, offset: &mut usize) {
     app.hits.add(r, Hit::Modal(ModalHit::Body));
     let h = inner.height as usize;
     *offset = (*offset).min(HELP.len().saturating_sub(h));
+    let inner = super::scroll::vbar(f, &mut app.hits, inner, HELP.len(), *offset, h, super::hit::ScrollTarget::Help);
     let lines: Vec<Line> = HELP
         .iter()
         .skip(*offset)
