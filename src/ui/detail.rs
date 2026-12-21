@@ -12,8 +12,10 @@ use super::repos::render_row;
 use super::{
     ACCENT, ADD, AUTHOR, BODY, CONFLICT, DEL_BG, Divider, Emphasis, FAINT, INK, MOD, MUTED, RANGE_BG, RULE, SHA, WHEN,
     action_style, date_time, draw_spans, fit_left, kind_color, pane_frame, pane_title, rel_time, sel_style, spin_frame,
+    title_buttons,
 };
 use crate::app::App;
+use crate::app::branch_tree::leaf_label;
 use crate::app::view::{DetailMode, DetailRow, FileSection};
 use crate::git::read::{RepoOpState, short};
 
@@ -28,6 +30,31 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
     let mut inner = pane_frame(f, area, &title, Divider::Left);
     app.hits.add(area, Hit::Pane(Pane::Detail));
+    if app.view.as_ref().is_some_and(|v| !matches!(v.detail, DetailMode::Loading(_))) {
+        // The toggle shows the current layout; clicking switches to the other one.
+        let tree = app.config.ui.file_tree;
+        let title_w: usize = title.iter().map(|s| s.content.width()).sum::<usize>() + 1;
+        let mut buttons: Vec<(String, Hit, Emphasis)> = Vec::new();
+        if tree {
+            // Dropped first (from the front) when the pane is too narrow for them.
+            buttons.push((" Collapse All ".into(), Hit::Button(Button::CollapseAllFolders), Emphasis::Quiet));
+            buttons.push((" Expand All ".into(), Hit::Button(Button::ExpandAllFolders), Emphasis::Quiet));
+        }
+        let full = if tree { " ⊞ Tree " } else { " ≡ List " };
+        let width: usize = buttons.iter().map(|(l, ..)| l.width() + 1).sum::<usize>() + full.width() + 1;
+        // Room as `title_buttons` reckons it; when the full row doesn't fit, the toggle drops to
+        // its icon (the tooltip names it) so Collapse All and Expand All can stay.
+        let room = (area.width as usize).saturating_sub(title_w + 4);
+        let toggle = if width <= room {
+            full
+        } else if tree {
+            " ⊞ "
+        } else {
+            " ≡ "
+        };
+        buttons.push((toggle.into(), Hit::Button(Button::ToggleFileTree), Emphasis::Quiet));
+        title_buttons(f, &mut app.hits, area, title_w, &buttons);
+    }
 
     let state = app.repo_state();
     let Some(v) = &app.view else { return };
@@ -179,7 +206,12 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
         let rect = Rect { x: area.x, y: area.y + vis as u16, width: area.width, height: 1 };
         let row = &v.detail_rows[idx];
         let cursor = idx == v.detail_list.sel;
-        let selected = matches!(row, DetailRow::File(..)) && v.in_detail_selection(idx);
+        let selected = !matches!(row, DetailRow::Header(..)) && v.in_detail_selection(idx);
+        let depth = v.detail_depth.get(idx).copied().unwrap_or(0) as usize;
+        let chevron = |key: Option<String>| {
+            let collapsed = key.is_some_and(|k| v.detail_collapsed.contains(&k));
+            Span::styled(if collapsed { "▸ " } else { "▾ " }, Style::default().fg(FAINT))
+        };
         let base = if !multi {
             if cursor { sel_style(focused) } else { Style::default() }
         } else if selected {
@@ -218,6 +250,7 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
                     btns.clear();
                 }
                 let left = vec![
+                    chevron(row.collapse_key()),
                     Span::styled(title, Style::default().fg(color).add_modifier(Modifier::BOLD)),
                     Span::styled(format!(" ({n})"), Style::default().fg(FAINT)),
                 ];
@@ -237,9 +270,24 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
                     x += bw + 1;
                 }
             }
+            DetailRow::Folder { path, count, .. } => {
+                let left = vec![
+                    lead,
+                    Span::raw("  ".repeat(depth.saturating_sub(1))),
+                    chevron(row.collapse_key()),
+                    Span::styled(
+                        leaf_label(path).to_string(),
+                        Style::default().fg(if cursor || selected { INK } else { MUTED }),
+                    ),
+                ];
+                let right = vec![Span::styled(count.to_string(), Style::default().fg(FAINT))];
+                render_row(f, rect, base, left, right, w);
+            }
             DetailRow::File(..) => {
                 let Some(e) = v.detail_row_entry(row) else { continue };
+                // In the tree the folders show the directory; the flat list dims it after the name.
                 let (dir, name) = match e.path.rsplit_once('/') {
+                    Some(_) if v.file_tree => (String::new(), leaf_label(&e.path).to_string()),
                     Some((d, n)) => (format!("{d}/"), n.to_string()),
                     None => (String::new(), e.path.clone()),
                 };
@@ -257,6 +305,7 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
                 };
                 let mut left = vec![
                     lead,
+                    Span::raw("  ".repeat(depth.saturating_sub(1))),
                     Span::styled(format!("{mark} "), mark_style),
                     Span::styled(name, Style::default().fg(name_fg)),
                 ];

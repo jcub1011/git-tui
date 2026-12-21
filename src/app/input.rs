@@ -491,6 +491,7 @@ impl App {
             KeyCode::Char('U') => self.stage_all(false),
             KeyCode::Char('d') => self.discard_selected(),
             KeyCode::Char('A') => self.dispatch(Action::ToggleAmend),
+            KeyCode::Char('t') => self.dispatch(Action::ToggleFileTree),
             KeyCode::Char('v') => {
                 if let Some(v) = &mut self.view
                     && matches!(v.detail, DetailMode::Wip)
@@ -1020,6 +1021,19 @@ impl App {
                 self.focus = Pane::Detail;
                 let shift = mods.contains(KeyModifiers::SHIFT);
                 let ctrl = mods.contains(KeyModifiers::CONTROL);
+                // A plain click on a section header or tree folder collapses or expands it.
+                let toggle = (!shift && !ctrl)
+                    .then(|| self.view.as_ref().and_then(|v| v.detail_rows.get(i)).and_then(|r| r.collapse_key()))
+                    .flatten();
+                if let Some(key) = toggle {
+                    if let Some(v) = &mut self.view {
+                        v.clear_multi_select();
+                        v.detail_list.sel = i;
+                    }
+                    self.toggle_detail_collapse(&key);
+                    self.open_selected_diff();
+                    return;
+                }
                 if let Some(v) = &mut self.view {
                     let wip = matches!(v.detail, DetailMode::Wip);
                     if ctrl && wip {
@@ -1136,6 +1150,13 @@ impl App {
             Button::DiscardSelected => self.discard_selected_files(),
             Button::DiscardAll => self.discard_all(),
             Button::UnstageAll => self.stage_all(false),
+            Button::ToggleFileTree => self.dispatch(Action::ToggleFileTree),
+            Button::CollapseAllFolders | Button::ExpandAllFolders => {
+                if let Some(v) = &mut self.view {
+                    v.clear_multi_select();
+                    v.set_all_folders_collapsed(b == Button::CollapseAllFolders);
+                }
+            }
             Button::Commit => self.dispatch(Action::Commit),
             Button::ToggleAmend => self.dispatch(Action::ToggleAmend),
             Button::AiGenerate => {

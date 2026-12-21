@@ -89,6 +89,9 @@ impl App {
                 Button::Pop => "Apply the most recent stash and drop it",
                 Button::StageAll => "Stage every change (S in Changes)",
                 Button::UnstageAll => "Unstage everything (U in Changes)",
+                Button::ToggleFileTree => "Show files as a folder tree or a flat list (t in Changes)",
+                Button::CollapseAllFolders => "Collapse every folder in the tree",
+                Button::ExpandAllFolders => "Expand every folder in the tree",
                 Button::StageSelected => {
                     "Stage the selected files (s) · Shift+click, drag, or Ctrl+click to select several"
                 }

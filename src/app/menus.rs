@@ -628,6 +628,11 @@ impl App {
             }
             return;
         }
+        if let Some(key) = row.collapse_key() {
+            let label = if v.detail_collapsed.contains(&key) { "Expand" } else { "Collapse" };
+            items.push(MenuItem::new(label, Action::ToggleDetailCollapse(key)));
+            items.push(MenuItem::sep());
+        }
         match &row {
             DetailRow::Header(FileSection::Unstaged, _) => {
                 items.push(MenuItem::new("Stage All", Action::StageAll));
@@ -636,6 +641,24 @@ impl App {
             }
             DetailRow::Header(FileSection::Staged, _) => {
                 items.push(MenuItem::new("Unstage All", Action::UnstageAll));
+            }
+            DetailRow::Folder { section, path, .. } => {
+                match section {
+                    FileSection::Unstaged => {
+                        items.push(MenuItem::new("Stage Folder", Action::StageSelected));
+                        items.push(MenuItem::danger("Discard Folder…", Action::DiscardSelected));
+                    }
+                    FileSection::Conflicted => items.push(MenuItem::new("Stage Folder", Action::StageSelected)),
+                    FileSection::Staged => items.push(MenuItem::new("Unstage Folder", Action::UnstageSelected)),
+                    FileSection::Commit => {}
+                }
+                let full = p.join(path);
+                if *section != FileSection::Commit || full.exists() {
+                    if !matches!(section, FileSection::Commit) {
+                        items.push(MenuItem::sep());
+                    }
+                    items.push(MenuItem::new("Open Folder", Action::OpenExplorer(full)));
+                }
             }
             DetailRow::File(sec, _) => {
                 let Some(f) = v.detail_row_entry(&row).cloned() else { return };
@@ -672,28 +695,34 @@ impl App {
             }
             _ => {}
         }
+        if matches!(row, DetailRow::Header(..) | DetailRow::Folder { .. }) {
+            if !matches!(items.last(), Some(i) if i.action.is_none()) {
+                items.push(MenuItem::sep());
+            }
+            let label = if v.file_tree { "Show as List" } else { "Show as Tree" };
+            items.push(MenuItem::new(label, Action::ToggleFileTree));
+        }
         self.push_menu("", x, y, items);
     }
 
     /// Enter/double-click on a staging row toggles staged state; on a commit file opens the diff.
+    /// On a section header or tree folder it collapses or expands it.
     pub fn detail_activate(&mut self, idx: usize) {
         let Some(v) = &self.view else { return };
         let Some(row) = v.detail_rows.get(idx).cloned() else { return };
+        if let Some(key) = row.collapse_key() {
+            return self.toggle_detail_collapse(&key);
+        }
         if v.has_multi_select() {
             // A file range moves the way the cursor's section does.
             match row {
-                DetailRow::Header(FileSection::Unstaged | FileSection::Conflicted, _)
-                | DetailRow::File(FileSection::Unstaged | FileSection::Conflicted, _) => self.stage_selected(true),
-                DetailRow::Header(FileSection::Staged, _) | DetailRow::File(FileSection::Staged, _) => {
-                    self.stage_selected(false)
-                }
+                DetailRow::File(FileSection::Unstaged | FileSection::Conflicted, _) => self.stage_selected(true),
+                DetailRow::File(FileSection::Staged, _) => self.stage_selected(false),
                 _ => {}
             }
             return;
         }
         match row {
-            DetailRow::Header(FileSection::Unstaged, _) => self.stage_selected(true),
-            DetailRow::Header(FileSection::Staged, _) => self.stage_selected(false),
             DetailRow::File(FileSection::Unstaged | FileSection::Conflicted, _) => self.stage_selected(true),
             DetailRow::File(FileSection::Staged, _) => self.stage_selected(false),
             DetailRow::File(FileSection::Commit, _) => {

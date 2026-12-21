@@ -61,6 +61,11 @@ pub enum Button {
     Pop,
     StageAll,
     UnstageAll,
+    /// Switch the Changes pane between a flat list and a folder tree.
+    ToggleFileTree,
+    /// Collapse or expand every folder of the Changes tree.
+    CollapseAllFolders,
+    ExpandAllFolders,
     StageSelected,
     UnstageSelected,
     DiscardSelected,

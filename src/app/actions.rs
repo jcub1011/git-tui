@@ -144,6 +144,10 @@ pub enum Action {
     StageAll,
     UnstageAll,
     DiscardSelected,
+    /// Switch the Changes pane between a flat list and a folder tree.
+    ToggleFileTree,
+    /// Collapse or expand a Changes section header or tree folder, by its key.
+    ToggleDetailCollapse(String),
 
     Refresh,
     ShowLog,
@@ -254,6 +258,8 @@ impl App {
                 }
                 self.load_log(true);
             }
+            Action::ToggleFileTree => self.toggle_file_tree(),
+            Action::ToggleDetailCollapse(key) => self.toggle_detail_collapse(&key),
             Action::ToggleSection(key) => {
                 if let Some(v) = &mut self.view {
                     if !v.collapsed.remove(&key) {
@@ -401,6 +407,9 @@ impl App {
         if v.has_multi_select() {
             return self.stage_selected_files(stage);
         }
+        if matches!(row, DetailRow::Folder { .. }) {
+            return self.stage_selected_files(stage);
+        }
         let op = match (row.clone(), stage) {
             (DetailRow::Header(FileSection::Unstaged, _), true)
             | (DetailRow::Header(FileSection::Staged, _), false) => {
@@ -421,6 +430,31 @@ impl App {
         };
         if let Some((op, paths)) = op {
             self.run_index_op(op, path, stage, paths);
+        }
+    }
+
+    /// Switch the Changes pane between a flat list and a folder tree, and remember it.
+    pub fn toggle_file_tree(&mut self) {
+        self.config.ui.file_tree = !self.config.ui.file_tree;
+        if let Some(v) = &mut self.view {
+            v.file_tree = self.config.ui.file_tree;
+            v.clear_multi_select();
+            v.rebuild_detail_rows();
+        }
+        self.persist_ui();
+    }
+
+    /// Collapse or expand a Changes header or folder. Section state is remembered across runs;
+    /// folders only for this view.
+    pub fn toggle_detail_collapse(&mut self, key: &str) {
+        let Some(v) = &mut self.view else { return };
+        v.toggle_detail_collapse(key);
+        if key.starts_with("section:") {
+            let mut keys: Vec<String> =
+                v.detail_collapsed.iter().filter(|k| k.starts_with("section:")).cloned().collect();
+            keys.sort();
+            self.config.ui.collapsed_change_sections = keys;
+            self.persist_ui();
         }
     }
 
@@ -473,6 +507,9 @@ impl App {
             _ if v.has_multi_select() => v.selected_files(&[FileSection::Unstaged]),
             DetailRow::Header(FileSection::Unstaged, _) => v.status.unstaged.clone(),
             DetailRow::File(FileSection::Unstaged, i) => v.status.unstaged.get(i).cloned().into_iter().collect(),
+            DetailRow::Folder { section: FileSection::Unstaged, path, .. } => {
+                v.files_under(FileSection::Unstaged, &path)
+            }
             _ => return,
         };
         self.confirm_discard(files);

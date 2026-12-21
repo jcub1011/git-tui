@@ -49,6 +49,10 @@ pub struct UiConfig {
     pub all_branches: bool,
     pub collapsed_groups: Vec<String>,
     pub collapsed_ref_sections: Vec<String>,
+    /// The Changes pane shows files as a folder tree (true) or a flat list (false).
+    pub file_tree: bool,
+    /// Collapsed Changes sections (`section:Unstaged`, …).
+    pub collapsed_change_sections: Vec<String>,
     pub last_clone_parent: Option<PathBuf>,
     pub last_repo: Option<PathBuf>,
     /// Azure DevOps organizations browsed for repos, most recent first.
@@ -97,6 +101,8 @@ impl Default for UiConfig {
             all_branches: true,
             collapsed_groups: Vec::new(),
             collapsed_ref_sections: vec!["Tags".into()],
+            file_tree: false,
+            collapsed_change_sections: Vec::new(),
             last_clone_parent: None,
             last_repo: None,
             azure_orgs: Vec::new(),

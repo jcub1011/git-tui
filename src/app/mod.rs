@@ -554,6 +554,8 @@ impl App {
         let collapsed = self.config.ui.collapsed_ref_sections.iter().cloned().collect();
         let mut view = RepoView::new(path.clone(), self.next_gen, collapsed);
         view.priority = self.config.ui.priority_branches.clone();
+        view.file_tree = self.config.ui.file_tree;
+        view.detail_collapsed = self.config.ui.collapsed_change_sections.iter().cloned().collect();
         // Show the cached snapshot right away; the reads below replace it.
         if let Some(snap) = self.cache_dir.as_deref().and_then(|d| cache::load_snapshot(d, &path)) {
             view.hydrate(snap);

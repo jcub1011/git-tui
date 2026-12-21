@@ -1958,3 +1958,119 @@ fn commit_message_box_resizes_vertically() {
     assert_eq!(h.app.config.ui.message_height, crate::config::DEFAULT_MESSAGE_HEIGHT);
     assert_ne!(message_top(&h).y, top.y);
 }
+
+#[test]
+fn headers_collapse_and_tree_view_groups_folders() {
+    use crate::app::view::{DetailRow, FileSection};
+    use crate::ui::hit::Button;
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("tree");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    let names = ["src/a.rs", "src/b.rs", "top.txt"];
+    for f in names {
+        std::fs::write(repo.join(f), "1\n").unwrap();
+    }
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "first"]);
+    for f in names {
+        std::fs::write(repo.join(f), "2\n").unwrap();
+    }
+    let repo = crate::workspace::registry::normalize_path(&repo);
+
+    let config_path = t.path().join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    let unstaged_files = |h: &Harness| {
+        h.app
+            .view
+            .as_ref()
+            .unwrap()
+            .detail_rows
+            .iter()
+            .filter(|r| matches!(r, DetailRow::File(FileSection::Unstaged, _)))
+            .count()
+    };
+    let header = |h: &Harness, sec: FileSection| {
+        let v = h.app.view.as_ref().unwrap();
+        v.detail_rows.iter().position(|r| matches!(r, DetailRow::Header(s, _) if *s == sec)).unwrap()
+    };
+    let click_row = |h: &mut Harness, i: usize| {
+        h.app.last_click = None;
+        h.click_hit(Hit::DetailRow(i), MouseButton::Left);
+        h.app.last_click = None;
+    };
+    assert_eq!(unstaged_files(&h), 3);
+
+    // Clicking the Unstaged header collapses it without staging anything; again expands it.
+    let u = header(&h, FileSection::Unstaged);
+    click_row(&mut h, u);
+    h.settle();
+    assert_eq!(unstaged_files(&h), 0);
+    assert!(staged_paths(&repo).is_empty());
+    assert_eq!(h.app.config.ui.collapsed_change_sections, ["section:Unstaged"]);
+    // Stage All on a collapsed section still stages everything.
+    h.click_hit(Hit::Button(Button::StageAll), MouseButton::Left);
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["src/a.rs", "src/b.rs", "top.txt"]);
+    h.click_hit(Hit::Button(Button::UnstageAll), MouseButton::Left);
+    h.settle();
+    let u = header(&h, FileSection::Unstaged);
+    click_row(&mut h, u);
+    assert_eq!(unstaged_files(&h), 3);
+    assert!(h.app.config.ui.collapsed_change_sections.is_empty());
+
+    // Tree view: the src files sit under a src folder; the cursor stays on its file.
+    {
+        let v = h.app.view.as_mut().unwrap();
+        v.detail_list.sel =
+            v.detail_rows.iter().position(|r| v.detail_row_path(r).as_deref() == Some("top.txt")).unwrap();
+    }
+    h.key(KeyCode::Char('4'));
+    h.key(KeyCode::Char('t'));
+    assert!(h.app.config.ui.file_tree);
+    let v = h.app.view.as_ref().unwrap();
+    assert_eq!(v.detail_row_path(&v.detail_rows[v.detail_list.sel]).as_deref(), Some("top.txt"));
+    let folder = v
+        .detail_rows
+        .iter()
+        .position(
+            |r| matches!(r, DetailRow::Folder { section: FileSection::Unstaged, path, count: 2 } if path == "src"),
+        )
+        .expect("src folder row");
+    assert_eq!(v.detail_row_path(&v.detail_rows[folder + 1]).as_deref(), Some("src/a.rs"));
+    // At the default pane width the folder buttons fit beside an icon-only toggle.
+    let screen = h.draw();
+    for label in ["Collapse All", "Expand All", " ⊞ "] {
+        assert!(screen.contains(label), "{label} missing:\n{screen}");
+    }
+
+    // Clicking the folder collapses it; `s` on it stages both of its files.
+    click_row(&mut h, folder);
+    assert_eq!(unstaged_files(&h), 1);
+    h.key(KeyCode::Char('s'));
+    h.settle();
+    assert_eq!(staged_paths(&repo), ["src/a.rs", "src/b.rs"]);
+
+    // Collapse All hides every file inside a folder (the staged src files here); Expand All
+    // brings them back. The top-level file stays visible throughout.
+    let visible = |h: &Harness| -> Vec<String> {
+        let v = h.app.view.as_ref().unwrap();
+        v.detail_rows.iter().filter_map(|r| v.detail_row_path(r)).collect()
+    };
+    h.click_hit(Hit::Button(Button::CollapseAllFolders), MouseButton::Left);
+    assert_eq!(visible(&h), ["top.txt"]);
+    h.click_hit(Hit::Button(Button::ExpandAllFolders), MouseButton::Left);
+    assert_eq!(visible(&h), ["top.txt", "src/a.rs", "src/b.rs"]);
+
+    // The title button switches back to the flat list.
+    h.click_hit(Hit::Button(Button::ToggleFileTree), MouseButton::Left);
+    assert!(!h.app.config.ui.file_tree);
+    assert!(!h.app.view.as_ref().unwrap().detail_rows.iter().any(|r| matches!(r, DetailRow::Folder { .. })));
+    assert!(h.app.hits.rect_of(Hit::Button(Button::CollapseAllFolders)).is_none());
+}

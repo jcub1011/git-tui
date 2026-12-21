@@ -118,10 +118,45 @@ pub enum FileSection {
     Commit,
 }
 
+impl FileSection {
+    /// Collapse key of the section (see [`RepoView::detail_collapsed`]).
+    pub fn collapse_key(self) -> String {
+        format!("section:{self:?}")
+    }
+
+    /// Collapse key of a folder in this section's tree.
+    pub fn folder_key(self, path: &str) -> String {
+        format!("folder:{self:?}:{path}")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailRow {
     Header(FileSection, usize),
+    /// A folder in the tree view: its full path (`src/app`) and how many files are inside.
+    Folder {
+        section: FileSection,
+        path: String,
+        count: usize,
+    },
     File(FileSection, usize),
+}
+
+impl DetailRow {
+    /// Collapse key of a header or folder row.
+    pub fn collapse_key(&self) -> Option<String> {
+        match self {
+            DetailRow::Header(sec, _) => Some(sec.collapse_key()),
+            DetailRow::Folder { section, path, .. } => Some(section.folder_key(path)),
+            DetailRow::File(..) => None,
+        }
+    }
+
+    pub fn section(&self) -> FileSection {
+        match self {
+            DetailRow::Header(s, _) | DetailRow::File(s, _) | DetailRow::Folder { section: s, .. } => *s,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -292,6 +327,12 @@ pub struct RepoView {
     // Detail / staging
     pub detail: DetailMode,
     pub detail_rows: Vec<DetailRow>,
+    /// Tree depth of each row in `detail_rows` (same index).
+    pub detail_depth: Vec<u8>,
+    /// Show the file lists as folder trees rather than flat lists.
+    pub file_tree: bool,
+    /// Collapsed sections (`section:Unstaged`) and tree folders (`folder:Unstaged:src/app`).
+    pub detail_collapsed: HashSet<String>,
     pub detail_list: ListState,
     /// Start of a file-range selection in the staging lists (row index); the cursor is
     /// `detail_list.sel`.
@@ -367,6 +408,9 @@ impl RepoView {
             filter_active: false,
             detail: DetailMode::Wip,
             detail_rows: Vec::new(),
+            detail_depth: Vec::new(),
+            file_tree: false,
+            detail_collapsed: HashSet::new(),
             detail_list: ListState::default(),
             detail_anchor: None,
             detail_picked: HashSet::new(),
@@ -670,28 +714,60 @@ impl RepoView {
         let anchor = self.detail_anchor.and_then(|a| self.detail_rows.get(a).cloned());
         let anchor_file = anchor.as_ref().and_then(|r| self.detail_row_path(r));
         self.detail_rows.clear();
-        match &self.detail {
+        self.detail_depth.clear();
+        let sections: Vec<FileSection> = match &self.detail {
             DetailMode::Wip => {
-                let s = &self.status;
-                if !s.conflicted.is_empty() {
-                    self.detail_rows.push(DetailRow::Header(FileSection::Conflicted, s.conflicted.len()));
-                    self.detail_rows
-                        .extend((0..s.conflicted.len()).map(|i| DetailRow::File(FileSection::Conflicted, i)));
+                let mut v = Vec::new();
+                if !self.status.conflicted.is_empty() {
+                    v.push(FileSection::Conflicted);
                 }
-                self.detail_rows.push(DetailRow::Header(FileSection::Unstaged, s.unstaged.len()));
-                self.detail_rows.extend((0..s.unstaged.len()).map(|i| DetailRow::File(FileSection::Unstaged, i)));
-                self.detail_rows.push(DetailRow::Header(FileSection::Staged, s.staged.len()));
-                self.detail_rows.extend((0..s.staged.len()).map(|i| DetailRow::File(FileSection::Staged, i)));
+                v.extend([FileSection::Unstaged, FileSection::Staged]);
+                v
             }
-            DetailMode::Commit(c) => {
-                self.detail_rows.push(DetailRow::Header(FileSection::Commit, c.files.len()));
-                self.detail_rows.extend((0..c.files.len()).map(|i| DetailRow::File(FileSection::Commit, i)));
+            DetailMode::Commit(_) => vec![FileSection::Commit],
+            DetailMode::Loading(_) => vec![],
+        };
+        for sec in sections {
+            let files = self.section_files(sec);
+            let n = files.len();
+            let mut rows: Vec<(DetailRow, u8)> = vec![(DetailRow::Header(sec, n), 0)];
+            if !self.detail_collapsed.contains(&sec.collapse_key()) {
+                if self.file_tree {
+                    use super::branch_tree::{Node, build};
+                    let names: Vec<(usize, &str)> =
+                        files.iter().enumerate().map(|(i, f)| (i, f.path.as_str())).collect();
+                    let is_collapsed = |p: &str| self.detail_collapsed.contains(&sec.folder_key(p));
+                    for node in build(&names, &[], &is_collapsed) {
+                        rows.push(match node {
+                            Node::Leaf { index, depth } => (DetailRow::File(sec, index), depth + 1),
+                            Node::Folder { path, depth, count } => {
+                                (DetailRow::Folder { section: sec, path, count }, depth + 1)
+                            }
+                        });
+                    }
+                } else {
+                    rows.extend((0..n).map(|i| (DetailRow::File(sec, i), 0)));
+                }
             }
-            DetailMode::Loading(_) => {}
+            for (r, d) in rows {
+                self.detail_rows.push(r);
+                self.detail_depth.push(d);
+            }
         }
         // Keep the selection on the same file (in the same section) if it still exists, else
         // stay at the same index.
         if let Some(i) = self.find_file_row(prev.as_ref(), prev_file.as_deref()) {
+            self.detail_list.sel = i;
+        } else if let Some(i) = prev.as_ref().and_then(|p| match p {
+            DetailRow::Folder { section, path, .. } => self
+                .detail_rows
+                .iter()
+                .position(|r| matches!(r, DetailRow::Folder { section: s, path: q, .. } if s == section && q == path)),
+            DetailRow::Header(sec, _) => {
+                self.detail_rows.iter().position(|r| matches!(r, DetailRow::Header(s, _) if s == sec))
+            }
+            DetailRow::File(..) => None,
+        }) {
             self.detail_list.sel = i;
         }
         // The range anchor follows its file too, and is dropped once the file has left its
@@ -700,6 +776,7 @@ impl RepoView {
             (DetailMode::Wip, Some(DetailRow::Header(sec, _))) => {
                 self.detail_rows.iter().position(|r| matches!(r, DetailRow::Header(s, _) if *s == sec))
             }
+            (DetailMode::Wip, Some(f @ DetailRow::Folder { .. })) => self.detail_rows.iter().position(|r| *r == f),
             (DetailMode::Wip, a) => self.find_file_row(a.as_ref(), anchor_file.as_deref()),
             _ => None,
         };
@@ -718,8 +795,61 @@ impl RepoView {
     fn pick_key(&self, r: &DetailRow) -> Option<(FileSection, String)> {
         match r {
             DetailRow::File(sec, _) => self.detail_row_path(r).map(|p| (*sec, p)),
-            DetailRow::Header(..) => None,
+            DetailRow::Header(..) | DetailRow::Folder { .. } => None,
         }
+    }
+
+    /// Every file of a section, in list order.
+    pub fn section_files(&self, sec: FileSection) -> &[crate::git::read::FileEntry] {
+        match sec {
+            FileSection::Conflicted => &self.status.conflicted,
+            FileSection::Unstaged => &self.status.unstaged,
+            FileSection::Staged => &self.status.staged,
+            FileSection::Commit => match &self.detail {
+                DetailMode::Commit(c) => &c.files,
+                _ => &[],
+            },
+        }
+    }
+
+    /// The files of `sec` inside the folder `path` (at any depth).
+    pub fn files_under(&self, sec: FileSection, path: &str) -> Vec<crate::git::read::FileEntry> {
+        let prefix = format!("{path}/");
+        self.section_files(sec).iter().filter(|f| f.path.starts_with(&prefix)).cloned().collect()
+    }
+
+    /// Collapse or expand a header or folder by its key.
+    pub fn toggle_detail_collapse(&mut self, key: &str) {
+        if !self.detail_collapsed.remove(key) {
+            self.detail_collapsed.insert(key.to_string());
+        }
+        self.rebuild_detail_rows();
+    }
+
+    /// Collapse (or expand) every tree folder in the shown sections. Section headers are left alone.
+    pub fn set_all_folders_collapsed(&mut self, collapsed: bool) {
+        self.detail_collapsed.retain(|k| !k.starts_with("folder:"));
+        if collapsed {
+            let sections: &[FileSection] = match &self.detail {
+                DetailMode::Wip => &[FileSection::Conflicted, FileSection::Unstaged, FileSection::Staged],
+                DetailMode::Commit(_) => &[FileSection::Commit],
+                DetailMode::Loading(_) => &[],
+            };
+            let mut keys = HashSet::new();
+            for &sec in sections {
+                for f in self.section_files(sec) {
+                    // Every ancestor folder of the file: `a`, `a/b`, … (not the file itself).
+                    let mut end = 0;
+                    while let Some(i) = f.path[end..].find('/') {
+                        end += i;
+                        keys.insert(sec.folder_key(&f.path[..end]));
+                        end += 1;
+                    }
+                }
+            }
+            self.detail_collapsed.extend(keys);
+        }
+        self.rebuild_detail_rows();
     }
 
     /// Whether a range or Ctrl+click picks are active (rather than just the cursor row).
@@ -760,9 +890,7 @@ impl RepoView {
     /// Row index of the file `path` in the same section as `row`.
     fn find_file_row(&self, row: Option<&DetailRow>, path: Option<&str>) -> Option<usize> {
         let (Some(row), Some(path)) = (row, path) else { return None };
-        let sec = match row {
-            DetailRow::File(s, _) | DetailRow::Header(s, _) => *s,
-        };
+        let sec = row.section();
         self.detail_rows.iter().position(|r| {
             matches!(r, DetailRow::File(s, _) if *s == sec) && self.detail_row_path(r).as_deref() == Some(path)
         })
@@ -781,16 +909,32 @@ impl RepoView {
     }
 
     /// Selected file rows (range and picks, or just the cursor row when neither is active)
-    /// whose section is one of `sections`. Section headers inside a range select nothing.
+    /// whose section is one of `sections`. A selected tree folder stands for every file in it;
+    /// section headers inside a range select nothing.
     pub fn selected_files(&self, sections: &[FileSection]) -> Vec<crate::git::read::FileEntry> {
         let multi = self.has_multi_select();
-        self.detail_rows
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| if multi { self.in_detail_selection(*i) } else { *i == self.detail_list.sel })
-            .filter(|(_, r)| matches!(r, DetailRow::File(s, _) if sections.contains(s)))
-            .filter_map(|(_, r)| self.detail_row_entry(r).cloned())
-            .collect()
+        let mut seen: HashSet<(FileSection, String)> = HashSet::new();
+        let mut out = Vec::new();
+        for (i, r) in self.detail_rows.iter().enumerate() {
+            if !(if multi { self.in_detail_selection(i) } else { i == self.detail_list.sel }) {
+                continue;
+            }
+            let files = match r {
+                DetailRow::File(s, _) if sections.contains(s) => {
+                    self.detail_row_entry(r).cloned().into_iter().collect()
+                }
+                DetailRow::Folder { section, path, .. } if sections.contains(section) => {
+                    self.files_under(*section, path)
+                }
+                _ => continue,
+            };
+            for f in files {
+                if seen.insert((r.section(), f.path.clone())) {
+                    out.push(f);
+                }
+            }
+        }
+        out
     }
 
     pub fn detail_row_path(&self, r: &DetailRow) -> Option<String> {
@@ -806,7 +950,7 @@ impl RepoView {
                 DetailMode::Commit(c) => c.files.get(*i),
                 _ => None,
             },
-            DetailRow::Header(..) => None,
+            DetailRow::Header(..) | DetailRow::Folder { .. } => None,
         }
     }
 }
