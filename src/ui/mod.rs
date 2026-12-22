@@ -20,6 +20,7 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::app::App;
+use crate::config::UiConfig;
 use hit::{Hit, HitMap, Pane, Split};
 
 // ---------------------------------------------------------------------------------------------
@@ -291,6 +292,19 @@ pub fn title_buttons(
     start_x
 }
 
+/// Draw a rule on a pane's header row from after its title (`title_w` columns) to its buttons,
+/// which start at `buttons_x`, separating the pane from the ones above.
+pub fn title_rule(f: &mut Frame, area: Rect, title_w: usize, buttons_x: u16) {
+    let x = area.x + title_w as u16 + 3;
+    if buttons_x > x + 2 {
+        let width = buttons_x - x - 2;
+        f.render_widget(
+            Paragraph::new("─".repeat(width as usize)).style(Style::default().fg(RULE)),
+            Rect { x, y: area.y, width, height: 1 },
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Time
 // ---------------------------------------------------------------------------------------------
@@ -339,6 +353,31 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 // Layout
 // ---------------------------------------------------------------------------------------------
 
+/// The narrowest History may get before the Commit pane moves from beside it to a bottom row.
+pub const MIN_HISTORY_WIDTH: u16 = 50;
+
+/// The widest the Commit column can be in a window `width` columns wide while leaving History
+/// [`MIN_HISTORY_WIDTH`].
+pub fn max_detail_width(ui: &UiConfig, width: u16) -> u16 {
+    let repos = if ui.show_repos { ui.repo_width } else { 0 };
+    let refs = if ui.show_refs { ui.refs_width } else { 0 };
+    width.saturating_sub(repos).saturating_sub(refs).saturating_sub(MIN_HISTORY_WIDTH)
+}
+
+/// Whether a window `width` columns wide is too narrow for the Commit pane to be a column.
+pub fn detail_as_row(ui: &UiConfig, width: u16) -> bool {
+    ui.detail_width > max_detail_width(ui, width)
+}
+
+/// The height of the Commit pane as a bottom row, in a main area `total` rows tall: at least six
+/// rows, leaving room above for the columns and an open diff. When there isn't room for both,
+/// it gets at most half.
+pub fn detail_row_height(wanted: u16, total: u16, diff_open: bool) -> u16 {
+    const MIN: u16 = 6;
+    let room = total.saturating_sub(if diff_open { 12 } else { 5 });
+    wanted.clamp(MIN, room.max(MIN)).min(room.max(total / 2))
+}
+
 pub fn draw(app: &mut App, f: &mut Frame) {
     app.hits.clear();
     let dragging = match app.drag {
@@ -352,20 +391,29 @@ pub fn draw(app: &mut App, f: &mut Frame) {
 
     let diff_open = app.view.as_ref().is_some_and(|v| v.diff.is_some());
     let maximized = diff_open && app.view.as_ref().is_some_and(|v| v.diff_maximized);
+    let as_row = app.view.is_some() && !maximized && detail_as_row(&app.config.ui, main.width);
+    let (upper, detail_row) = if as_row {
+        let h = detail_row_height(app.config.ui.detail_height, main.height, diff_open);
+        let [upper, row] = Layout::vertical([Constraint::Min(0), Constraint::Length(h)]).areas(main);
+        (upper, Some(row))
+    } else {
+        (main, None)
+    };
+    app.areas.upper = upper;
     let (cols, diff_area) = if maximized {
         (None, Some(main))
     } else if diff_open {
         let pct = app.config.ui.diff_height_pct.clamp(15, 85);
-        let diff_h = (main.height as u32 * pct as u32 / 100) as u16;
-        let [top, bottom] = Layout::vertical([Constraint::Min(5), Constraint::Length(diff_h.max(5))]).areas(main);
+        let diff_h = (upper.height as u32 * pct as u32 / 100) as u16;
+        let [top, bottom] = Layout::vertical([Constraint::Min(5), Constraint::Length(diff_h.max(5))]).areas(upper);
         (Some(top), Some(bottom))
     } else {
-        (Some(main), None)
+        (Some(upper), None)
     };
 
     if let Some(cols) = cols {
         app.areas.columns = cols;
-        draw_columns(app, f, cols);
+        draw_columns(app, f, cols, !as_row);
     }
     if let Some(d) = diff_area {
         app.areas.diff = d;
@@ -374,6 +422,10 @@ pub fn draw(app: &mut App, f: &mut Frame) {
             app.hits.add(Rect { x: d.x, y: d.y, width: d.width, height: 1 }, Hit::Splitter(Split::Diff));
         }
         diff::draw(app, f, d);
+    }
+    if let Some(r) = detail_row {
+        app.areas.detail = r;
+        detail::draw(app, f, r, true);
     }
     status::draw(app, f, status_area);
     modal::draw(app, f, area);
@@ -470,7 +522,8 @@ fn draw_tooltip(app: &mut App, f: &mut Frame, area: Rect) {
     f.render_widget(Paragraph::new(text).block(block), r);
 }
 
-fn draw_columns(app: &mut App, f: &mut Frame, area: Rect) {
+/// Draw the side-by-side panes, the Commit pane among them if `with_detail`.
+fn draw_columns(app: &mut App, f: &mut Frame, area: Rect, with_detail: bool) {
     let ui = &app.config.ui;
     let has_view = app.view.is_some();
     let show_repos = ui.show_repos || !has_view;
@@ -495,27 +548,38 @@ fn draw_columns(app: &mut App, f: &mut Frame, area: Rect) {
         constraints.push(Constraint::Length(ui.refs_width));
     }
     constraints.push(Constraint::Min(20));
-    constraints.push(Constraint::Length(ui.detail_width));
+    if with_detail {
+        constraints.push(Constraint::Length(ui.detail_width));
+    }
     let rects = Layout::default().direction(Direction::Horizontal).constraints(constraints).split(area);
     let mut i = 0;
     if show_repos {
         app.areas.repos = rects[i];
         repos::draw(app, f, rects[i]);
         let r = rects[i];
-        app.hits.add(Rect { x: r.x + r.width - 1, y: r.y, width: 1, height: r.height }, Hit::Splitter(Split::Repos));
+        app.hits.add(
+            Rect { x: (r.x + r.width).saturating_sub(1), y: r.y, width: r.width.min(1), height: r.height },
+            Hit::Splitter(Split::Repos),
+        );
         i += 1;
     }
     if show_refs {
         app.areas.refs = rects[i];
         refs::draw(app, f, rects[i]);
         let r = rects[i];
-        app.hits.add(Rect { x: r.x + r.width - 1, y: r.y, width: 1, height: r.height }, Hit::Splitter(Split::Refs));
+        app.hits.add(
+            Rect { x: (r.x + r.width).saturating_sub(1), y: r.y, width: r.width.min(1), height: r.height },
+            Hit::Splitter(Split::Refs),
+        );
         i += 1;
     }
     app.areas.graph = rects[i];
     graph::draw(app, f, rects[i]);
+    if !with_detail {
+        return;
+    }
     app.areas.detail = rects[i + 1];
-    detail::draw(app, f, rects[i + 1]);
+    detail::draw(app, f, rects[i + 1], false);
     let r = rects[i + 1];
     app.hits.add(Rect { x: r.x, y: r.y, width: 1, height: r.height }, Hit::Splitter(Split::Detail));
 }

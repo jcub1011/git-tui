@@ -39,6 +39,9 @@ pub struct UiConfig {
     pub repo_width: u16,
     pub refs_width: u16,
     pub detail_width: u16,
+    /// Rows of the Commit pane, its header included, when it is a row along the bottom because
+    /// the window is too narrow for it as a column.
+    pub detail_height: u16,
     /// Height of the diff pane as a percentage of the main area.
     pub diff_height_pct: u16,
     /// Rows of the commit message box in the Changes pane, its title row included.
@@ -66,6 +69,9 @@ pub struct UiConfig {
     /// Show a tooltip after the mouse rests on something.
     pub tooltips: bool,
 }
+
+/// Default height of the Commit pane as a bottom row (see [`UiConfig::detail_height`]).
+pub const DEFAULT_DETAIL_HEIGHT: u16 = 14;
 
 /// Default height of the commit message box (see [`UiConfig::message_height`]).
 pub const DEFAULT_MESSAGE_HEIGHT: u16 = 8;
@@ -99,6 +105,7 @@ impl Default for UiConfig {
             repo_width: 30,
             refs_width: 30,
             detail_width: 46,
+            detail_height: DEFAULT_DETAIL_HEIGHT,
             diff_height_pct: 50,
             message_height: DEFAULT_MESSAGE_HEIGHT,
             commit_files_height: DEFAULT_COMMIT_FILES_HEIGHT,

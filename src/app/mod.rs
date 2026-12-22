@@ -114,6 +114,9 @@ impl TextSel {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Areas {
     pub main: Rect,
+    /// The part of `main` the columns and the diff share: all of it, unless the Commit pane is
+    /// a row along the bottom.
+    pub upper: Rect,
     pub columns: Rect,
     pub repos: Rect,
     pub refs: Rect,

@@ -185,6 +185,11 @@ impl Harness {
         s
     }
 
+    fn resize(&mut self, w: u16, h: u16) -> String {
+        self.term.backend_mut().resize(w, h);
+        self.draw()
+    }
+
     fn key(&mut self, code: KeyCode) {
         self.key_mod(code, KeyModifiers::NONE);
     }
@@ -2499,4 +2504,134 @@ fn ctrl_c_copies_a_commit_message_selection_and_otherwise_quits() {
     // With nothing selected, Ctrl+C quits as always.
     h.key_mod(KeyCode::Char('c'), KeyModifiers::CONTROL);
     assert!(h.app.quit);
+}
+
+/// Drag from `(x, y)` to `(x2, y2)` with the left button. Never counts as a double-click.
+fn drag(h: &mut Harness, (x, y): (u16, u16), (x2, y2): (u16, u16)) {
+    h.app.last_click = None;
+    mouse_at(h, MouseEventKind::Down(MouseButton::Left), x, y);
+    mouse_at(h, MouseEventKind::Drag(MouseButton::Left), x2, y2);
+    mouse_at(h, MouseEventKind::Up(MouseButton::Left), x2, y2);
+    h.app.last_click = None;
+}
+
+/// Whether the Commit pane is a full-width row at the bottom of the main area.
+fn detail_is_row(h: &Harness) -> bool {
+    let (m, d) = (h.app.areas.main, h.app.areas.detail);
+    assert_eq!(d.y + d.height, if d.x == 0 { m.height } else { h.app.areas.columns.height });
+    d.x == m.x && d.width == m.width
+}
+
+#[test]
+fn narrow_window_moves_commit_pane_to_a_bottom_row() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    assert!(!detail_is_row(&h));
+    h.resize(120, 40);
+    assert!(detail_is_row(&h));
+    let (g, d) = (h.app.areas.graph, h.app.areas.detail);
+    assert_eq!((g.x + g.width, g.y + g.height), (120, d.y), "History takes the freed width, above the row");
+    assert_eq!(d.height, crate::config::DEFAULT_DETAIL_HEIGHT);
+
+    // The switch is where History would drop under its minimum.
+    h.resize(156, 40);
+    assert!(!detail_is_row(&h));
+    assert_eq!(h.app.areas.graph.width, crate::ui::MIN_HISTORY_WIDTH);
+    h.resize(155, 40);
+    assert!(detail_is_row(&h));
+    // Hiding a pane makes room for the column again.
+    h.resize(130, 40);
+    assert!(detail_is_row(&h));
+    h.app.toggle_repos_pane();
+    h.draw();
+    assert!(!detail_is_row(&h));
+    h.app.toggle_repos_pane();
+
+    // Widening the column stops short of flipping the layout.
+    h.resize(170, 48);
+    let d = h.app.areas.detail;
+    drag(&mut h, (d.x, d.y + 3), (62, d.y + 3));
+    assert!(!detail_is_row(&h));
+    assert_eq!(h.app.areas.graph.width, crate::ui::MIN_HISTORY_WIDTH);
+}
+
+#[test]
+fn bottom_row_stacks_under_the_diff_and_resizes() {
+    use crate::app::view::FileSection;
+    use crate::ui::hit::{Button, Split};
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    h.resize(120, 40);
+
+    // Files on the left, the message box on the right.
+    let file = h.app.hits.rect_of(Hit::DetailRow(0)).unwrap();
+    let msg = h.app.hits.rect_of(Hit::Pane(Pane::Message)).unwrap();
+    assert!(file.x + file.width < msg.x, "{file:?} {msg:?}");
+    assert!(h.app.hits.rect_of(Hit::Splitter(Split::Message)).is_none());
+
+    // The header resizes the row, and its buttons still work.
+    let d = h.app.areas.detail;
+    drag(&mut h, (60, d.y), (60, d.y - 5));
+    assert_eq!(h.app.areas.detail.y, d.y - 5);
+    let saved = crate::config::Config::load(&t.path().join("cfg").join("config.toml")).unwrap();
+    assert_eq!(saved.ui.detail_height, d.height + 5);
+    for _ in 0..2 {
+        mouse_at(&mut h, MouseEventKind::Down(MouseButton::Left), 60, d.y - 5);
+        mouse_at(&mut h, MouseEventKind::Up(MouseButton::Left), 60, d.y - 5);
+    }
+    assert_eq!(h.app.areas.detail, d, "double-click resets");
+    let tree = h.app.config.ui.file_tree;
+    h.click_hit(Hit::Button(Button::ToggleFileTree), MouseButton::Left);
+    assert_ne!(h.app.config.ui.file_tree, tree);
+
+    // With a file open: columns, diff, Commit pane, top to bottom.
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    let row = h.app.view.as_ref().unwrap().detail_list.sel;
+    h.click_hit(Hit::DetailRow(row), MouseButton::Left);
+    h.settle();
+    let a = h.app.areas;
+    assert!(h.app.view.as_ref().unwrap().diff.is_some());
+    assert!(detail_is_row(&h));
+    assert_eq!(a.columns.y + a.columns.height, a.diff.y);
+    assert_eq!(a.diff.y + a.diff.height, a.detail.y);
+    for y in [a.diff.y - 3, a.diff.y + 2] {
+        let from = h.app.areas.diff.y;
+        drag(&mut h, (60, from), (60, y));
+        assert_eq!(h.app.areas.diff.y, y, "the diff's border follows the pointer");
+        assert_eq!(h.app.areas.detail, a.detail);
+    }
+
+    // Maximized, the diff covers everything.
+    h.click_hit(Hit::Button(Button::DiffMaximize), MouseButton::Left);
+    assert_eq!(h.app.areas.diff, h.app.areas.main);
+    assert!(h.app.hits.rect_of(Hit::Pane(Pane::Detail)).is_none());
+    h.click_hit(Hit::Button(Button::DiffMaximize), MouseButton::Left);
+    assert!(detail_is_row(&h));
+
+    for (w, rows) in [(80, 24), (40, 10), (10, 4), (3, 2), (1, 1)] {
+        h.resize(w, rows);
+    }
+}
+
+#[test]
+fn bottom_row_shows_a_commit_side_by_side() {
+    use crate::ui::hit::Split;
+    let t = tempfile::tempdir().unwrap();
+    let lines: Vec<String> = (0..60).map(|i| format!("line{i:02}")).collect();
+    let mut h = commit_view_harness(t.path(), &lines.join("\n"));
+    h.resize(120, 40);
+    let r = h.app.areas.commit_msg;
+    let file = h.app.hits.rect_of(Hit::DetailRow(0)).unwrap();
+    assert!(r.x + r.width < file.x, "{r:?} {file:?}");
+    assert_eq!(file.y, r.y, "both start at the top");
+    assert!(h.app.hits.rect_of(Hit::Splitter(Split::CommitFiles)).is_none());
+    let details = rect_text(&h, h.app.areas.detail);
+    assert!(details.contains("t@e.com") && details.contains("root commit"), "{details}");
+    for _ in 0..80 {
+        mouse_at(&mut h, MouseEventKind::ScrollDown, r.x + 1, r.y + 1);
+    }
+    assert!(rect_text(&h, r).contains("line59"));
+    for (w, rows) in [(80, 24), (40, 10), (10, 4), (3, 2), (1, 1)] {
+        h.resize(w, rows);
+    }
 }

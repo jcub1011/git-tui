@@ -1034,6 +1034,10 @@ impl App {
                 self.config.ui.commit_files_height = crate::config::DEFAULT_COMMIT_FILES_HEIGHT;
                 self.save_config();
             }
+            Hit::Splitter(Split::DetailRow) if double => {
+                self.config.ui.detail_height = crate::config::DEFAULT_DETAIL_HEIGHT;
+                self.save_config();
+            }
             Hit::Splitter(s) => self.drag = Some(Drag::Split(s)),
             Hit::ColumnDivider(c) => {
                 if double {
@@ -1435,7 +1439,15 @@ impl App {
                     Split::Detail => {
                         let right = a.columns.x + a.columns.width;
                         let w = right.saturating_sub(x);
-                        self.config.ui.detail_width = w.clamp(20, a.columns.width * 2 / 3);
+                        // Any wider and the pane would jump to the bottom row mid-drag.
+                        let room = crate::ui::max_detail_width(&self.config.ui, a.columns.width);
+                        self.config.ui.detail_width = w.min(a.columns.width * 2 / 3).min(room).max(20);
+                    }
+                    Split::DetailRow => {
+                        // The header follows the pointer: everything below it is the pane.
+                        let h = (a.main.y + a.main.height).saturating_sub(y);
+                        let diff_open = self.view.as_ref().is_some_and(|v| v.diff.is_some());
+                        self.config.ui.detail_height = crate::ui::detail_row_height(h, a.main.height, diff_open);
                     }
                     Split::Message => {
                         // The title row follows the pointer: everything below it is the box.
@@ -1451,9 +1463,10 @@ impl App {
                             crate::ui::detail::commit_files_height(h, a.commit.height, a.commit_fixed);
                     }
                     Split::Diff => {
-                        let bottom = a.main.y + a.main.height;
+                        let bottom = a.upper.y + a.upper.height;
                         let h = bottom.saturating_sub(y);
-                        let pct = (h as u32 * 100 / a.main.height.max(1) as u32) as u16;
+                        // Rounded up, as drawing rounds down: the border stays under the pointer.
+                        let pct = (h as u32 * 100).div_ceil(a.upper.height.max(1) as u32) as u16;
                         self.config.ui.diff_height_pct = pct.clamp(15, 85);
                     }
                 }

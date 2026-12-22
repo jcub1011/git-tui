@@ -19,7 +19,10 @@ pub enum Pane {
 pub enum Split {
     Repos,
     Refs,
+    /// The left edge of the Commit pane as a column.
     Detail,
+    /// The top edge of the Commit pane as a bottom row.
+    DetailRow,
     Diff,
     /// The top edge of the commit message box (resizes it vertically).
     Message,

@@ -9,8 +9,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::hit::{Button, Hit, Pane};
 use super::{
-    ADD, ADD_BG, DEL, DEL_BG, Divider, Emphasis, FAINT, LOCAL, MOD, RANGE_BG, RULE, SEL_FOCUSED, SEL_UNFOCUSED, SHA,
-    SURFACE, WHEN, action_style, fit_left, pane_frame, title_buttons, title_style,
+    ADD, ADD_BG, DEL, DEL_BG, Divider, Emphasis, FAINT, LOCAL, MOD, RANGE_BG, SEL_FOCUSED, SEL_UNFOCUSED, SHA, SURFACE,
+    WHEN, action_style, fit_left, pane_frame, title_buttons, title_rule, title_style,
 };
 use crate::app::App;
 use crate::app::view::DiffRow;
@@ -75,13 +75,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     buttons.push((" ✕ ".into(), Hit::Button(Button::DiffClose), Emphasis::Quiet));
     let buttons_x = title_buttons(f, &mut app.hits, area, title.width() + 3, &buttons);
     // A rule runs from the title to the buttons, separating the diff from the panes above.
-    let rule_x = area.x + title.width() as u16 + 3;
-    if buttons_x > rule_x + 2 {
-        f.render_widget(
-            Paragraph::new("─".repeat((buttons_x - rule_x - 2) as usize)).style(Style::default().fg(RULE)),
-            Rect { x: rule_x, y: area.y, width: buttons_x - rule_x - 2, height: 1 },
-        );
-    }
+    title_rule(f, area, title.width(), buttons_x);
 
     let Some(diff) = &d.diff else {
         let msg = d.error.clone().unwrap_or_else(|| "Loading diff…".into());

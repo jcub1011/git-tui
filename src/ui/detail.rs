@@ -1,4 +1,5 @@
-//! The right-hand pane: staging area + commit box for the WIP row, or commit details.
+//! The Commit pane: staging area + commit box for the WIP row, or commit details. A column on the
+//! right, or a row along the bottom when the window is narrow.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
@@ -12,14 +13,15 @@ use super::repos::render_row;
 use super::{
     ACCENT, ADD, AUTHOR, BODY, CONFLICT, DEL_BG, Divider, Emphasis, FAINT, INK, MOD, MUTED, RANGE_BG, RULE, SHA, WHEN,
     action_style, date_time, draw_spans, fit_left, kind_color, pane_frame, pane_title, rel_time, sel_style, spin_frame,
-    title_buttons,
+    title_buttons, title_rule,
 };
 use crate::app::branch_tree::leaf_label;
 use crate::app::view::{DetailMode, DetailRow, FileSection};
 use crate::app::{App, Drag};
 use crate::git::read::{RepoOpState, short};
 
-pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
+/// `row`: the pane is a wide row along the bottom, so its parts go side by side.
+pub fn draw(app: &mut App, f: &mut Frame, area: Rect, row: bool) {
     app.areas.commit_msg = Rect::default();
     let focused = matches!(app.focus, Pane::Detail | Pane::Message);
     let wip = app.view.as_ref().is_some_and(|v| matches!(v.detail, DetailMode::Wip));
@@ -29,12 +31,18 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     if wip && app.view.as_ref().is_some_and(|v| v.stale_status) {
         title.push(Span::styled(format!("  {} refreshing", spin_frame(app.spinner)), Style::default().fg(FAINT)));
     }
-    let mut inner = pane_frame(f, area, &title, Divider::Left);
+    let mut inner = pane_frame(f, area, &title, if row { Divider::None } else { Divider::Left });
     app.hits.add(area, Hit::Pane(Pane::Detail));
+    if row {
+        // The header resizes the row; the title buttons added next take precedence.
+        app.hits.add(Rect { height: area.height.min(1), ..area }, Hit::Splitter(Split::DetailRow));
+    }
+    let title_w: usize = title.iter().map(|s| s.content.width()).sum();
+    let mut buttons_x = area.x + area.width;
     if app.view.as_ref().is_some_and(|v| !matches!(v.detail, DetailMode::Loading(_))) {
         // The toggle shows the current layout; clicking switches to the other one.
         let tree = app.config.ui.file_tree;
-        let title_w: usize = title.iter().map(|s| s.content.width()).sum::<usize>() + 1;
+        let title_w = title_w + 1;
         let mut buttons: Vec<(String, Hit, Emphasis)> = Vec::new();
         if tree {
             // Dropped first (from the front) when the pane is too narrow for them.
@@ -54,7 +62,10 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
             " ≡ "
         };
         buttons.push((toggle.into(), Hit::Button(Button::ToggleFileTree), Emphasis::Quiet));
-        title_buttons(f, &mut app.hits, area, title_w, &buttons);
+        buttons_x = title_buttons(f, &mut app.hits, area, title_w, &buttons);
+    }
+    if row {
+        title_rule(f, area, title_w, buttons_x);
     }
 
     let state = app.repo_state();
@@ -91,12 +102,21 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 
     match &v.detail {
-        DetailMode::Wip => draw_wip(app, f, inner),
+        DetailMode::Wip => draw_wip(app, f, inner, row),
         DetailMode::Loading(_) => {
             f.render_widget(Paragraph::new(Span::styled("Loading…", Style::default().fg(FAINT))), inner);
         }
-        DetailMode::Commit(_) => draw_commit(app, f, inner),
+        DetailMode::Commit(_) => draw_commit(app, f, inner, row),
     }
+}
+
+/// Split the pane into halves with a rule between them.
+fn halves(f: &mut Frame, area: Rect) -> (Rect, Rect) {
+    let [left, gap, right] =
+        Layout::horizontal([Constraint::Fill(1), Constraint::Length(3), Constraint::Fill(1)]).areas(area);
+    let rule: Vec<Line> = (0..gap.height).map(|_| Line::from(" │")).collect();
+    f.render_widget(Paragraph::new(rule).style(Style::default().fg(RULE)), gap);
+    (left, right)
 }
 
 /// Smallest commit message box: title row, one text row, button row.
@@ -108,8 +128,14 @@ pub fn message_height(wanted: u16, total: u16) -> u16 {
     wanted.max(MIN_MESSAGE_HEIGHT).min(total.saturating_sub(2)).max(MIN_MESSAGE_HEIGHT.min(total))
 }
 
-fn draw_wip(app: &mut App, f: &mut Frame, area: Rect) {
+fn draw_wip(app: &mut App, f: &mut Frame, area: Rect, row: bool) {
     app.areas.wip = area;
+    if row {
+        let (files, message) = halves(f, area);
+        draw_file_list(app, f, files);
+        draw_message(app, f, message);
+        return;
+    }
     let msg_h = message_height(app.config.ui.message_height, area.height);
     let [list_area, msg_area] = Layout::vertical([Constraint::Min(2), Constraint::Length(msg_h)]).areas(area);
     draw_file_list(app, f, list_area);
@@ -132,8 +158,15 @@ pub fn commit_files_height(wanted: u16, total: u16, fixed: u16) -> u16 {
     wanted.clamp(MIN_COMMIT_FILES, room)
 }
 
-fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
+fn draw_commit(app: &mut App, f: &mut Frame, area: Rect, row: bool) {
     app.areas.commit = area;
+    // Side by side, the files get their own half and the message and details fill the other.
+    let (area, files_area) = if row {
+        let (left, right) = halves(f, area);
+        (left, Some(right))
+    } else {
+        (area, None)
+    };
     let dragging = app.drag == Some(Drag::Split(Split::CommitFiles));
     let wanted = app.config.ui.commit_files_height;
     let Some(v) = &mut app.view else { return };
@@ -185,8 +218,12 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
 
     let fixed = details_h + 1;
     app.areas.commit_fixed = fixed;
-    let files_h = commit_files_height(wanted, area.height, fixed);
-    let room = area.height.saturating_sub(fixed + files_h) as usize;
+    let below = match files_area {
+        // A short row clips the details rather than hide the message.
+        Some(_) => details_h.min(area.height.saturating_sub(MIN_COMMIT_MESSAGE)),
+        None => fixed + commit_files_height(wanted, area.height, fixed),
+    };
+    let room = area.height.saturating_sub(below) as usize;
 
     // The message wraps to the pane; when it doesn't fit, it scrolls with a scrollbar in the
     // last column.
@@ -248,6 +285,11 @@ fn draw_commit(app: &mut App, f: &mut Frame, area: Rect) {
     // One region for all the detail lines, so a selection can span them.
     let details_top = area.y + msg_h as u16;
     app.hits.add(Rect { y: details_top, height: y - details_top, ..area }, Hit::Text(TextArea::CommitDetails));
+
+    if let Some(files) = files_area {
+        draw_file_list(app, f, files);
+        return;
+    }
 
     // The rule above the file list resizes it.
     if y < bottom {
