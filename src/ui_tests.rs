@@ -700,7 +700,10 @@ fn aliases_for_clones_and_groups() {
     }
     h.key(KeyCode::Enter);
     let screen = h.draw();
-    assert!(screen.contains("Hotfix Sandbox  widget-2"), "alias shown with the real folder dimmed: {screen}");
+    assert!(screen.contains("Hotfix Sandbox") && !screen.contains("widget-2"), "{screen}");
+    let i = row_of(&h, &|r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry: 1, .. }));
+    let tip = h.app.tooltip_for(Hit::TreeRow(i)).unwrap().join("\n");
+    assert!(tip.contains("Alias for the folder widget-2"), "{tip}");
 
     // Alias the group from its context menu.
     let g = row_of(&h, &|r| matches!(r, crate::workspace::tree::TreeRow::Group { .. }));
@@ -2633,5 +2636,224 @@ fn bottom_row_shows_a_commit_side_by_side() {
     assert!(rect_text(&h, r).contains("line59"));
     for (w, rows) in [(80, 24), (40, 10), (10, 4), (3, 2), (1, 1)] {
         h.resize(w, rows);
+    }
+}
+
+/// A dirty repo with two more branches, one in a folder, in a half-screen window.
+fn compact_harness(t: &Path) -> (Harness, std::path::PathBuf) {
+    let (mut h, repo) = staging_harness(t);
+    for b in ["feature/long-branch-name-for-testing", "other"] {
+        git(&repo, &["branch", b]);
+    }
+    h.app.dispatch(crate::app::actions::Action::Refresh);
+    h.settle();
+    h.resize(84, 53);
+    (h, repo)
+}
+
+fn row_text(h: &Harness, y: u16) -> String {
+    rect_text(h, ratatui::layout::Rect { x: 0, y, width: h.app.areas.main.width, height: 1 })
+}
+
+fn ref_row(h: &Harness, f: impl Fn(&crate::app::view::RefRow) -> bool) -> usize {
+    h.app.view.as_ref().unwrap().ref_rows.iter().position(f).unwrap()
+}
+
+#[test]
+fn compact_window_gives_history_the_full_width() {
+    use crate::app::view::FileSection;
+    use crate::ui::hit::{Button, Split};
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = compact_harness(t.path());
+    let (g, d) = (h.app.areas.graph, h.app.areas.detail);
+    assert_eq!((g.x, g.y, g.width), (0, 1, 84));
+    assert_eq!((d.x, d.width), (0, 84));
+    for hit in [
+        Hit::Pane(Pane::Repos),
+        Hit::Pane(Pane::Refs),
+        Hit::Splitter(Split::Repos),
+        Hit::Splitter(Split::Refs),
+        // Nothing staged is selected, so there is nothing to unstage.
+        Hit::Button(Button::UnstageSelected),
+    ] {
+        assert!(h.app.hits.rect_of(hit).is_none(), "{hit:?}");
+    }
+    let top = row_text(&h, 0);
+    assert!(top.contains("pending * ▾") && top.contains("⎇ main ▾"), "{top}");
+    let bottom = row_text(&h, 52);
+    assert!(!bottom.contains("pending") && !bottom.contains("Branches") && bottom.contains("? Help"), "{bottom}");
+    let screen = h.draw();
+    assert!(screen.contains("✨") && screen.contains("Generate ") && !screen.contains("Generat…"), "{screen}");
+    let r = h.app.hits.rect_of(Hit::Button(Button::AiGenerate)).unwrap();
+    assert!(!row_text(&h, r.y).contains('…'), "{}", row_text(&h, r.y));
+
+    // Tab stays among the panes on screen.
+    for want in [Pane::Graph, Pane::Detail, Pane::Graph] {
+        h.key(KeyCode::Tab);
+        assert_eq!(h.app.focus, want);
+    }
+
+    // With a diff open, and in windows of any size, with and without a drawer.
+    select_file(&mut h, FileSection::Unstaged, "a.txt");
+    let row = h.app.view.as_ref().unwrap().detail_list.sel;
+    h.click_hit(Hit::DetailRow(row), MouseButton::Left);
+    h.settle();
+    assert!(h.app.view.as_ref().unwrap().diff.is_some());
+    for focus in [Pane::Detail, Pane::Repos, Pane::Refs] {
+        h.app.set_focus(focus);
+        for (w, rows) in [(84, 53), (80, 24), (40, 10), (24, 9), (10, 4), (3, 2), (1, 1)] {
+            h.resize(w, rows);
+            assert_eq!(h.app.focus, focus);
+        }
+    }
+    // Too short for the top bar: the status bar names the repo and has the toggles.
+    h.app.set_focus(Pane::Detail);
+    h.resize(84, 7);
+    let bottom = row_text(&h, 6);
+    assert!(bottom.contains("pending") && bottom.contains("Branches"), "{bottom}");
+}
+
+#[test]
+fn compact_drawers_open_and_close() {
+    use crate::ui::hit::Button;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = compact_harness(t.path());
+    let graph_sel = h.app.view.as_ref().unwrap().graph.sel;
+
+    for (key, pane, button) in [
+        (KeyCode::Char('1'), Pane::Repos, Button::ShowRepos),
+        (KeyCode::F(2), Pane::Repos, Button::ShowRepos),
+        (KeyCode::Char('2'), Pane::Refs, Button::ShowRefs),
+        (KeyCode::F(3), Pane::Refs, Button::ShowRefs),
+    ] {
+        h.key(key);
+        assert_eq!(h.app.focus, pane);
+        let r = h.app.hits.rect_of(Hit::Pane(pane)).unwrap();
+        assert_eq!((r.x, r.y, r.width), (0, 1, crate::ui::DRAWER_WIDTH));
+        h.key(KeyCode::Esc);
+        assert!(!h.app.drawer_open() && h.app.hits.rect_of(Hit::Pane(pane)).is_none());
+
+        // The name in the top bar opens it and closes it again.
+        h.app.last_click = None;
+        h.click_hit(Hit::Button(button), MouseButton::Left);
+        assert_eq!(h.app.focus, pane);
+        h.click_hit(Hit::Button(button), MouseButton::Left);
+        assert!(!h.app.drawer_open());
+
+        // A click beside it only closes it, and the wheel does not reach what is behind.
+        for b in [MouseButton::Left, MouseButton::Right] {
+            h.key(key);
+            assert_eq!(h.app.hits.pane_at(80, 4), None);
+            mouse_at(&mut h, MouseEventKind::Down(b), 80, 4);
+            mouse_at(&mut h, MouseEventKind::Up(b), 80, 4);
+            assert!(!h.app.drawer_open() && h.app.modals.is_empty());
+            assert_eq!(h.app.view.as_ref().unwrap().graph.sel, graph_sel);
+        }
+    }
+    // One drawer replaces the other.
+    h.key(KeyCode::Char('1'));
+    h.click_hit(Hit::Button(Button::ShowRefs), MouseButton::Left);
+    assert_eq!(h.app.focus, Pane::Refs);
+    let ui = &h.app.config.ui;
+    assert!(ui.show_repos && ui.show_refs, "drawers leave the saved settings alone");
+
+    // Opening a repo closes the drawer.
+    h.key(KeyCode::Char('1'));
+    let row = h.app.tree_rows.iter().position(|r| matches!(r, crate::workspace::tree::TreeRow::Clone { .. })).unwrap();
+    h.app.last_click = None;
+    h.click_hit(Hit::TreeRow(row), MouseButton::Left);
+    assert!(h.app.drawer_open(), "a single click only selects");
+    h.click_hit(Hit::TreeRow(row), MouseButton::Left);
+    assert!(!h.app.drawer_open());
+    h.settle();
+}
+
+#[test]
+fn compact_branches_drawer_checks_out_and_filters() {
+    use crate::app::view::RefRow;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = compact_harness(t.path());
+
+    // Folding a folder keeps the drawer open.
+    h.key(KeyCode::Char('2'));
+    let folder = ref_row(&h, |r| matches!(r, RefRow::Folder { .. }));
+    h.app.view.as_mut().unwrap().refs_list.sel = folder;
+    h.key(KeyCode::Enter);
+    assert!(h.app.drawer_open());
+
+    // Esc clears a filter first, then closes.
+    h.key(KeyCode::Char('/'));
+    for c in "oth".chars() {
+        h.key(KeyCode::Char(c));
+    }
+    h.key(KeyCode::Enter);
+    h.key(KeyCode::Esc);
+    assert!(h.app.drawer_open() && h.app.view.as_ref().unwrap().filter.value.is_empty());
+    h.key(KeyCode::Esc);
+    assert!(!h.app.drawer_open());
+
+    // Checking out a branch closes it.
+    h.key(KeyCode::Char('2'));
+    let other = ref_row(&h, |r| matches!(r, RefRow::Local(i) if *i == 2));
+    h.app.view.as_mut().unwrap().refs_list.sel = other;
+    h.key(KeyCode::Enter);
+    assert!(!h.app.drawer_open());
+    h.settle();
+    assert!(row_text(&h, 0).contains("⎇ other ▾"), "{}", row_text(&h, 0));
+}
+
+#[test]
+fn resizing_across_the_compact_width_and_splitter_limit() {
+    use crate::ui::hit::Split;
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = compact_harness(t.path());
+    h.resize(170, 48);
+    h.key(KeyCode::Char('1'));
+    h.resize(84, 53);
+    assert_eq!(h.app.focus, Pane::Graph, "shrinking does not leave a drawer open");
+    h.resize(170, 48);
+    assert!(h.app.hits.rect_of(Hit::Splitter(Split::Repos)).is_some());
+    assert!(h.app.hits.rect_of(Hit::Splitter(Split::Refs)).is_some());
+
+    // Exactly wide enough for the default columns.
+    h.resize(110, 48);
+    assert!(!h.app.compact);
+    h.resize(109, 48);
+    assert!(h.app.compact);
+
+    // Dragging a splitter stops before the columns would turn into drawers.
+    for split in [Split::Repos, Split::Refs] {
+        h.resize(120, 48);
+        let r = h.app.hits.rect_of(Hit::Splitter(split)).unwrap();
+        drag(&mut h, (r.x, 5), (r.x + 40, 5));
+        assert!(!h.app.compact);
+    }
+    assert_eq!(h.app.config.ui.repo_width + h.app.config.ui.refs_width, 70);
+
+    // Growing with a drawer open for a hidden pane does not strand the focus there.
+    h.resize(170, 48);
+    h.app.toggle_repos_pane();
+    h.resize(84, 53);
+    h.key(KeyCode::Char('1'));
+    assert!(h.app.drawer_open());
+    h.resize(170, 48);
+    assert_eq!(h.app.focus, Pane::Graph);
+}
+
+#[test]
+fn repo_rows_show_the_branch_only_when_it_fits() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = compact_harness(t.path());
+    git(&repo, &["checkout", "-q", "feature/long-branch-name-for-testing"]);
+    h.app.dispatch(crate::app::actions::Action::Refresh);
+    h.settle();
+    let row = h.app.tree_rows.iter().position(|r| matches!(r, crate::workspace::tree::TreeRow::Clone { .. })).unwrap();
+    for (width, shown) in [(30, false), (60, true)] {
+        h.app.config.ui.repo_width = width;
+        h.resize(200, 48);
+        let text = rect_text(&h, h.app.hits.rect_of(Hit::TreeRow(row)).unwrap());
+        assert!(text.contains("pending") && text.trim_end().ends_with(" *"), "{text}");
+        assert_eq!(text.contains("feature/long-branch-name-for-testing"), shown, "{text}");
+        assert!(!text.contains('…') && text.contains("feature") == shown, "{text}");
     }
 }

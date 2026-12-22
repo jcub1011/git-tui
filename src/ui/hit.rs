@@ -155,6 +155,8 @@ pub enum Hit {
     Modal(ModalHit),
     /// Outside every modal while one is open.
     Backdrop,
+    /// The faded panes behind an open Repos or Branches drawer.
+    DrawerBackdrop,
     /// Plain text that can be drag-selected and copied. Registered over content cells only,
     /// on top of the hit it stands in for (see [`TextArea::fallback`]).
     Text(TextArea),
@@ -245,10 +247,16 @@ impl HitMap {
     /// The pane (if any) under a point, ignoring finer-grained regions.
     pub fn pane_at(&self, x: u16, y: u16) -> Option<Pane> {
         let p = Position { x, y };
-        self.regions.iter().rev().find_map(|(r, h)| match h {
-            Hit::Pane(pane) if r.contains(p) => Some(*pane),
-            _ => None,
-        })
+        self.regions
+            .iter()
+            .rev()
+            .find_map(|(r, h)| match h {
+                Hit::Pane(pane) if r.contains(p) => Some(Some(*pane)),
+                // Panes behind a drawer are out of reach.
+                Hit::DrawerBackdrop if r.contains(p) => Some(None),
+                _ => None,
+            })
+            .flatten()
     }
 
     pub fn rect_of(&self, hit: Hit) -> Option<Rect> {

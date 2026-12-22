@@ -477,6 +477,7 @@ impl App {
         let Some(refs) = &v.refs else { return };
         let Some(row) = v.ref_rows.get(idx).cloned() else { return };
         let p = v.path.clone();
+        let folds = matches!(row, RefRow::Section(..) | RefRow::Folder { .. } | RefRow::Remote(_));
         let action = match row {
             RefRow::Section(sec, _) => Action::ToggleSection(sec.title().into()),
             RefRow::Folder { key, .. } => Action::ToggleSection(key),
@@ -525,6 +526,9 @@ impl App {
             }
         };
         self.dispatch(action);
+        if !folds {
+            self.close_drawer();
+        }
     }
 
     // ----- Graph -----

@@ -113,6 +113,8 @@ impl TextSel {
 /// Rectangles from the last draw, used for splitter math.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Areas {
+    /// The repo and branch bar of the compact layout; empty when it is not drawn.
+    pub top_bar: Rect,
     pub main: Rect,
     /// The part of `main` the columns and the diff share: all of it, unless the Commit pane is
     /// a row along the bottom.
@@ -162,6 +164,9 @@ pub struct App {
     pub hits: HitMap,
     pub areas: Areas,
     pub drag: Option<Drag>,
+    /// The window is too narrow for Repos and Branches as columns; they open as drawers. Set by
+    /// each draw (see [`App::set_compact`]).
+    pub compact: bool,
     pub text_sel: Option<TextSel>,
     pub last_click: Option<(Instant, Hit)>,
 
@@ -222,6 +227,7 @@ impl App {
             hits: HitMap::default(),
             areas: Areas::default(),
             drag: None,
+            compact: false,
             text_sel: None,
             last_click: None,
             running: HashMap::new(),
@@ -643,6 +649,7 @@ impl App {
         if self.focus == Pane::Diff || self.focus == Pane::Message {
             self.focus = Pane::Graph;
         }
+        self.close_drawer();
     }
 
     /// Close the open repo. It is not saved to the cache: this only happens when the repo is

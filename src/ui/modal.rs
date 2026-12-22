@@ -670,7 +670,7 @@ const HELP: &[(&str, &str)] = &[
     ("Ctrl+G / Ctrl+Z", "in the message: generate it with AI (text there is a hint) · restore the previous text"),
     ("Shift+arrows / drag", "in the message: select (Ctrl+Shift+←/→ by word) · Ctrl+C copies · Ctrl+X cuts"),
     ("z", "maximize / restore the diff"),
-    ("F2 / F3", "show/hide Repos · Branches panes"),
+    ("F2 / F3", "show/hide Repos · Branches (in a narrow window they open over the left side; Esc closes)"),
     ("F5 / Ctrl+R", "refresh everything"),
     ("L", "command log (every git command and its output)"),
     ("Ctrl+O", "in a dialog: browse for the field (folder picker, Azure DevOps repos)"),

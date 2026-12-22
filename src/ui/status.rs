@@ -15,7 +15,11 @@ use crate::git::read::RepoOpState;
 pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     let bg = Style::default().bg(SURFACE);
     let mut spans: Vec<Span> = Vec::new();
-    if let Some(v) = &app.view {
+    // The top bar, when there is one, names the repo and branch and opens their lists.
+    let top_bar = app.areas.top_bar.height > 0;
+    if top_bar {
+        spans.push(Span::raw(" "));
+    } else if let Some(v) = &app.view {
         spans.push(Span::styled(
             format!(" {} ", app.display_name_of(&v.path)),
             Style::default().fg(REPO).add_modifier(Modifier::BOLD),
@@ -52,10 +56,11 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 
     // Right side: pane toggles (so hidden panes can be restored with the mouse) and help.
     let help = " ? Help ";
-    let toggles: [(&str, bool, Button); 2] = [
+    let toggles: &[(&str, bool, Button)] = &[
         (" Repos ", app.config.ui.show_repos, Button::ShowRepos),
         (" Branches ", app.config.ui.show_refs, Button::ShowRefs),
     ];
+    let toggles = if top_bar { &[] } else { toggles };
     let toggles_w: usize = toggles.iter().map(|(l, _, _)| l.width() + 1).sum();
     let right_w = help.width() + toggles_w;
     let left_w: usize = spans.iter().map(|s| s.content.width()).sum();
@@ -87,7 +92,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
 
     if area.width as usize > right_w + 20 {
         let mut x = area.x + area.width - right_w as u16;
-        for (label, on, b) in toggles {
+        for &(label, on, b) in toggles {
             let w = label.width() as u16;
             let st = if on { Style::default().fg(MUTED) } else { Style::default().fg(FAINT) };
             let r = Rect { x, y: area.y, width: w, height: 1 };

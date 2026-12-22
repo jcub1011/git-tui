@@ -129,6 +129,7 @@ impl App {
 
         // Global keys.
         match k.code {
+            KeyCode::Esc if self.drawer_open() && !self.refs_filtered() => return self.close_drawer(),
             KeyCode::Char('q') => return self.dispatch(Action::Quit),
             KeyCode::Char('?') | KeyCode::F(1) => return self.dispatch(Action::Help),
             KeyCode::Tab => return self.cycle_focus(1),
@@ -177,10 +178,51 @@ impl App {
         }
     }
 
+    /// Whether Repos or Branches is open as a drawer: in the compact layout, exactly while it has
+    /// the focus.
+    pub fn drawer_open(&self) -> bool {
+        self.compact && matches!(self.focus, Pane::Repos | Pane::Refs)
+    }
+
+    /// Close the drawer, if one is open, by moving the focus to the panes behind it.
+    pub fn close_drawer(&mut self) {
+        if self.drawer_open() {
+            let maximized = self.view.as_ref().is_some_and(|v| v.diff_maximized && v.diff.is_some());
+            self.focus = if maximized { Pane::Diff } else { Pane::Graph };
+        }
+    }
+
+    /// Switch between the compact layout and columns. Neither starts with a drawer open or with
+    /// the focus on a hidden pane.
+    pub fn set_compact(&mut self, compact: bool) {
+        if compact == self.compact {
+            return;
+        }
+        self.compact = compact;
+        self.close_drawer();
+        let hidden = match self.focus {
+            Pane::Repos => !self.config.ui.show_repos,
+            Pane::Refs => !self.config.ui.show_refs,
+            _ => false,
+        };
+        if hidden && self.view.is_some() {
+            self.focus = Pane::Graph;
+        }
+    }
+
+    fn toggle_drawer(&mut self, p: Pane) {
+        if self.focus == p { self.close_drawer() } else { self.set_focus(p) }
+    }
+
+    /// Whether Branches has the focus and a filter that Esc should clear first.
+    fn refs_filtered(&self) -> bool {
+        self.focus == Pane::Refs && self.view.as_ref().is_some_and(|v| !v.filter.value.is_empty())
+    }
+
     pub fn set_focus(&mut self, p: Pane) {
         let ok = match p {
-            Pane::Repos => self.config.ui.show_repos,
-            Pane::Refs => self.config.ui.show_refs && self.view.is_some(),
+            Pane::Repos => self.config.ui.show_repos || self.compact,
+            Pane::Refs => (self.config.ui.show_refs || self.compact) && self.view.is_some(),
             Pane::Graph | Pane::Detail | Pane::Message => self.view.is_some(),
             Pane::Diff => self.view.as_ref().is_some_and(|v| v.diff.is_some()),
         };
@@ -190,14 +232,17 @@ impl App {
     }
 
     fn cycle_focus(&mut self, dir: isize) {
+        if self.drawer_open() {
+            return self.close_drawer();
+        }
         let mut order = Vec::new();
         let maximized = self.view.as_ref().is_some_and(|v| v.diff_maximized && v.diff.is_some());
         if !maximized {
-            if self.config.ui.show_repos {
+            if self.config.ui.show_repos && !self.compact {
                 order.push(Pane::Repos);
             }
             if self.view.is_some() {
-                if self.config.ui.show_refs {
+                if self.config.ui.show_refs && !self.compact {
                     order.push(Pane::Refs);
                 }
                 order.push(Pane::Graph);
@@ -215,7 +260,11 @@ impl App {
         self.focus = order[next];
     }
 
+    /// Show or hide the Repos column; in the compact layout, open or close its drawer.
     pub fn toggle_repos_pane(&mut self) {
+        if self.compact {
+            return self.toggle_drawer(Pane::Repos);
+        }
         self.config.ui.show_repos = !self.config.ui.show_repos;
         if !self.config.ui.show_repos && self.focus == Pane::Repos {
             self.focus = Pane::Graph;
@@ -226,7 +275,11 @@ impl App {
         self.persist_ui();
     }
 
+    /// Like [`App::toggle_repos_pane`], for Branches.
     pub fn toggle_refs_pane(&mut self) {
+        if self.compact {
+            return self.toggle_drawer(Pane::Refs);
+        }
         self.config.ui.show_refs = !self.config.ui.show_refs;
         if !self.config.ui.show_refs && self.focus == Pane::Refs {
             self.focus = Pane::Graph;
@@ -1150,6 +1203,7 @@ impl App {
                     self.dispatch(Action::DiffApply);
                 }
             }
+            Hit::DrawerBackdrop => self.close_drawer(),
             Hit::Button(b) => self.button(b, x, y),
             Hit::Modal(_) | Hit::Backdrop | Hit::Scrollbar(_) | Hit::Text(_) => {}
         }
@@ -1202,6 +1256,7 @@ impl App {
                 }
                 self.diff_menu(x, y);
             }
+            Hit::DrawerBackdrop => self.close_drawer(),
             Hit::Pane(Pane::Repos) => self.repos_header_menu(x, y),
             Hit::Pane(Pane::Message) | Hit::Button(Button::AiGenerate) => self.message_menu(x, y),
             Hit::Button(Button::ReposMenu) => self.repos_header_menu(x, y),
@@ -1430,11 +1485,14 @@ impl App {
                 match s {
                     Split::Repos => {
                         let w = x.saturating_sub(a.repos.x) + 1;
-                        self.config.ui.repo_width = w.clamp(12, a.columns.width / 2);
+                        // Any wider and the columns would turn into drawers mid-drag.
+                        let max = crate::ui::max_nav_width(self.config.ui.refs_width, a.columns.width);
+                        self.config.ui.repo_width = w.min(max).max(12);
                     }
                     Split::Refs => {
                         let w = x.saturating_sub(a.refs.x) + 1;
-                        self.config.ui.refs_width = w.clamp(12, a.columns.width / 2);
+                        let max = crate::ui::max_nav_width(self.config.ui.repo_width, a.columns.width);
+                        self.config.ui.refs_width = w.min(max).max(12);
                     }
                     Split::Detail => {
                         let right = a.columns.x + a.columns.width;

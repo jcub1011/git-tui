@@ -73,7 +73,7 @@ impl App {
             Hit::RefRow(i) => self.ref_tooltip(i),
             Hit::DetailRow(i) => self.detail_tooltip(i),
             Hit::Modal(m) => self.modal_tooltip(m),
-            Hit::Pane(_) | Hit::DiffRow(_) | Hit::Backdrop | Hit::Text(_) => None,
+            Hit::Pane(_) | Hit::DiffRow(_) | Hit::Backdrop | Hit::DrawerBackdrop | Hit::Text(_) => None,
         }
     }
 
@@ -124,6 +124,8 @@ impl App {
                 Button::DiffDiscardLines => "Discard the selected lines from the working tree (d)",
                 Button::DiffWhitespace => "Ignore whitespace-only changes (w)",
                 Button::DiffHunk(_) => "Stage or unstage this whole hunk",
+                Button::ShowRepos if self.compact => "Switch repos (1 or F2, Esc closes)",
+                Button::ShowRefs if self.compact => "Branches, tags, stashes, and worktrees (2 or F3, Esc closes)",
                 Button::ShowRepos => "Show or hide the Repos pane (F2)",
                 Button::ShowRefs => "Show or hide the Branches pane (F3)",
                 Button::Help => "Every key and mouse action (?)",

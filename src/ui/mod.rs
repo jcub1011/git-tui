@@ -11,6 +11,7 @@ pub mod repos;
 pub mod scroll;
 pub mod status;
 pub mod text;
+pub mod topbar;
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -369,6 +370,25 @@ pub fn detail_as_row(ui: &UiConfig, width: u16) -> bool {
     ui.detail_width > max_detail_width(ui, width)
 }
 
+/// Whether a window `width` columns wide is too narrow for Repos and Branches as columns, so they
+/// open as drawers over the other panes instead. Hiding either pane makes no difference: a toggle
+/// must not switch the layout.
+pub fn is_compact(ui: &UiConfig, width: u16) -> bool {
+    width < ui.repo_width.saturating_add(ui.refs_width).saturating_add(MIN_HISTORY_WIDTH)
+}
+
+/// The widest Repos or Branches can be dragged in a window `width` columns wide, with the other
+/// one `other` columns wide, without the window becoming too narrow for columns.
+pub fn max_nav_width(other: u16, width: u16) -> u16 {
+    width.saturating_sub(other).saturating_sub(MIN_HISTORY_WIDTH).min(width / 2)
+}
+
+/// The preferred width of an open Repos or Branches drawer.
+pub const DRAWER_WIDTH: u16 = 44;
+
+/// Windows shorter than this have no top bar.
+const MIN_TOP_BAR_ROWS: u16 = 8;
+
 /// The height of the Commit pane as a bottom row, in a main area `total` rows tall: at least six
 /// rows, leaving room above for the columns and an open diff. When there isn't room for both,
 /// it gets at most half.
@@ -386,7 +406,11 @@ pub fn draw(app: &mut App, f: &mut Frame) {
     };
     app.hits.set_dragging_bar(dragging);
     let area = f.area();
-    let [main, status_area] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    app.set_compact(app.view.is_some() && is_compact(&app.config.ui, area.width));
+    let bar_h = u16::from(app.compact && area.height >= MIN_TOP_BAR_ROWS);
+    let [top_bar, main, status_area] =
+        Layout::vertical([Constraint::Length(bar_h), Constraint::Min(3), Constraint::Length(1)]).areas(area);
+    app.areas.top_bar = top_bar;
     app.areas.main = main;
 
     let diff_open = app.view.as_ref().is_some_and(|v| v.diff.is_some());
@@ -427,10 +451,38 @@ pub fn draw(app: &mut App, f: &mut Frame) {
         app.areas.detail = r;
         detail::draw(app, f, r, true);
     }
+    if app.drawer_open() {
+        draw_drawer(app, f, main);
+    }
+    if bar_h > 0 {
+        topbar::draw(app, f, top_bar);
+    }
     status::draw(app, f, status_area);
     modal::draw(app, f, area);
     draw_text_selection(app, f);
     draw_tooltip(app, f, area);
+}
+
+/// Draw the focused one of Repos and Branches over the left of `area`, fading what is behind it.
+fn draw_drawer(app: &mut App, f: &mut Frame, area: Rect) {
+    let area = area.intersection(f.area());
+    let buf = f.buffer_mut();
+    for pos in area.positions() {
+        let cell = &mut buf[pos];
+        let fg = if cell.fg == RULE { RULE } else { FAINT };
+        cell.set_style(Style::reset().fg(fg));
+    }
+    app.hits.add(area, Hit::DrawerBackdrop);
+    let width = DRAWER_WIDTH.min(area.width.saturating_sub(8)).max(20).min(area.width);
+    let r = Rect { width, ..area };
+    f.render_widget(ratatui::widgets::Clear, r);
+    if app.focus == Pane::Repos {
+        app.areas.repos = r;
+        repos::draw(app, f, r);
+    } else {
+        app.areas.refs = r;
+        refs::draw(app, f, r);
+    }
 }
 
 /// Highlight the text selection and read its text from the frame. The selection is dropped
@@ -526,8 +578,8 @@ fn draw_tooltip(app: &mut App, f: &mut Frame, area: Rect) {
 fn draw_columns(app: &mut App, f: &mut Frame, area: Rect, with_detail: bool) {
     let ui = &app.config.ui;
     let has_view = app.view.is_some();
-    let show_repos = ui.show_repos || !has_view;
-    let show_refs = ui.show_refs && has_view;
+    let show_repos = (ui.show_repos && !app.compact) || !has_view;
+    let show_refs = ui.show_refs && !app.compact && has_view;
 
     if !has_view {
         let repos_w = if show_repos { ui.repo_width.max(30).min(area.width) } else { 0 };

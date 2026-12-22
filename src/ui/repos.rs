@@ -75,7 +75,7 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                 }
                 (l, vec![Span::styled(format!(" {count}"), Style::default().fg(FAINT))])
             }
-            TreeRow::Clone { entry, depth, single } => {
+            TreeRow::Clone { entry, depth, .. } => {
                 let e = &app.entries[*entry];
                 let is_active = active.as_ref().is_some_and(|a| same_path(a, &e.path));
                 let indent = "  ".repeat(*depth as usize);
@@ -92,44 +92,38 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
                     Span::styled(marker, Style::default().fg(REPO)),
                     Span::styled(e.display_name(), name_style),
                 ];
-                if e.alias.is_some() {
-                    // Keep the real folder visible (space permitting) so aliased clones can't be
-                    // confused.
-                    extra.push(Span::styled(format!("  {}", e.folder_name()), Style::default().fg(FAINT)));
-                } else if *single
-                    && let Some(r) = &e.remote
-                    && !r.name.eq_ignore_ascii_case(&e.folder_name())
-                {
-                    // A single-clone group has no header, so show the repo name if it differs.
-                    extra.push(Span::styled(format!(" ({})", r.name), Style::default().fg(FAINT)));
-                }
+                // The folder and remote names are in the tooltip.
                 let spin = app.syncing(&e.path).map(|_| spin_frame(app.spinner));
-                (l, badges(e, spin, is_active))
+                let mut right = badges(e, spin);
+                if let Some(s) = e.summary.as_ref().filter(|_| !e.missing) {
+                    add_branch(&l, &mut right, s.head.label(), is_active, w);
+                }
+                (l, right)
             }
             TreeRow::Worktree { entry, wt, depth } => {
                 let e = &app.entries[*entry];
-                let w = e.summary.as_ref().and_then(|s| s.worktrees.get(*wt));
-                let is_active = match (w, &active) {
+                let tree = e.summary.as_ref().and_then(|s| s.worktrees.get(*wt));
+                let is_active = match (tree, &active) {
                     (Some(w), Some(a)) => same_path(&w.path, a),
                     _ => false,
                 };
                 let indent = "  ".repeat(*depth as usize);
-                let name = w.map(|w| w.name.clone()).unwrap_or_default();
-                let branch = w.and_then(|w| w.branch.clone()).unwrap_or_default();
+                let name = tree.map(|t| t.name.clone()).unwrap_or_default();
+                let branch = tree.and_then(|t| t.branch.clone()).unwrap_or_default();
                 let style = if is_active {
                     Style::default().fg(REPO).add_modifier(Modifier::BOLD)
                 } else {
                     Style::default().fg(BODY)
                 };
-                (
-                    vec![
-                        Span::raw(indent),
-                        Span::styled(if is_active { "● " } else { "  " }, Style::default().fg(REPO)),
-                        Span::styled("⎇ ", Style::default().fg(super::TREE_DIM)),
-                        Span::styled(name, style),
-                    ],
-                    vec![Span::styled(branch, Style::default().fg(if is_active { LOCAL } else { LOCAL_DIM }))],
-                )
+                let l = vec![
+                    Span::raw(indent),
+                    Span::styled(if is_active { "● " } else { "  " }, Style::default().fg(REPO)),
+                    Span::styled("⎇ ", Style::default().fg(super::TREE_DIM)),
+                    Span::styled(name, style),
+                ];
+                let mut right = Vec::new();
+                add_branch(&l, &mut right, branch, is_active, w);
+                (l, right)
             }
         };
         render_row_with_extra(f, row_rect, base, left, extra, right, w);
@@ -137,9 +131,20 @@ pub fn draw(app: &mut App, f: &mut Frame, area: Rect) {
     }
 }
 
-/// `spin` is the spinner glyph to show while a fetch/pull/push runs against the clone.
-/// `active` brightens the branch for the open clone.
-fn badges(e: &crate::workspace::RepoEntry, spin: Option<&'static str>, active: bool) -> Vec<Span<'static>> {
+/// Put `branch` before the badges in `right`, but only when all of it fits beside the whole name
+/// in `left`: a row of cut-off names is harder to read than one without the branch, which the
+/// tooltip gives. `active` brightens it for the open clone.
+fn add_branch(left: &[Span], right: &mut Vec<Span<'static>>, branch: String, active: bool, width: usize) {
+    const GAP: usize = 2;
+    let used: usize = left.iter().chain(right.iter()).map(|s| s.content.width()).sum();
+    if used + GAP + branch.width() <= width {
+        right.insert(0, Span::styled(branch, Style::default().fg(if active { LOCAL } else { LOCAL_DIM })));
+    }
+}
+
+/// The state of a clone, always shown whole. `spin` is the spinner glyph to show while a
+/// fetch/pull/push runs against it.
+fn badges(e: &crate::workspace::RepoEntry, spin: Option<&'static str>) -> Vec<Span<'static>> {
     let mut out = Vec::new();
     if e.missing {
         out.push(Span::styled("missing", Style::default().fg(CONFLICT)));
@@ -153,11 +158,10 @@ fn badges(e: &crate::workspace::RepoEntry, spin: Option<&'static str>, active: b
     };
     if s.state != RepoOpState::Clean {
         out.push(Span::styled(
-            format!("{} ", s.state.label()),
+            format!(" {}", s.state.label()),
             Style::default().fg(CONFLICT).add_modifier(Modifier::BOLD),
         ));
     }
-    out.push(Span::styled(fit(&s.head.label(), 18), Style::default().fg(if active { LOCAL } else { LOCAL_DIM })));
     if let Some(spin) = spin {
         out.push(Span::styled(format!(" {spin}"), Style::default().fg(MOD)));
     }

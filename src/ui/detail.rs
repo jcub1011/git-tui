@@ -312,7 +312,7 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
     if matches!(v.detail, DetailMode::Wip) && area.height >= 3 {
         area.height -= 1;
         let bar = Rect { y: area.y + area.height, height: 1, ..area };
-        draw_selection_bar(f, &mut app.hits, v, bar);
+        draw_selection_bar(f, &mut app.hits, v, bar, app.compact);
     }
     let h = area.height as usize;
     v.detail_list.height = h;
@@ -461,8 +461,15 @@ fn draw_file_list(app: &mut App, f: &mut Frame, area: Rect) {
 }
 
 /// Buttons for the selected files: the Shift/Ctrl selection, or the file under the cursor.
-/// Each shows how many selected files it applies to and is dimmed when that is none.
-fn draw_selection_bar(f: &mut Frame, hits: &mut crate::ui::hit::HitMap, v: &crate::app::view::RepoView, bar: Rect) {
+/// Each shows how many selected files it applies to and is dimmed (left out if `compact`) when
+/// that is none.
+fn draw_selection_bar(
+    f: &mut Frame,
+    hits: &mut crate::ui::hit::HitMap,
+    v: &crate::app::view::RepoView,
+    bar: Rect,
+    compact: bool,
+) {
     let counts = [
         (
             v.selected_files(&[FileSection::Unstaged, FileSection::Conflicted]).len(),
@@ -481,6 +488,9 @@ fn draw_selection_bar(f: &mut Frame, hits: &mut crate::ui::hit::HitMap, v: &crat
     let long = long_w <= bar.width as usize;
     let mut parts: Vec<(String, Style, Option<Hit>)> = Vec::new();
     for (n, verb, b, danger) in counts {
+        if compact && n == 0 {
+            continue;
+        }
         let style = action_style(match (n, danger) {
             (0, _) => Emphasis::Disabled,
             (_, true) => Emphasis::Danger,
@@ -625,9 +635,9 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
         f.set_cursor_position(Position { x: cx, y: cy });
     }
 
-    let commit_label = if amend { " ✔ Amend ".to_string() } else { format!(" ✔ Commit ({staged}) ") };
+    let commit_label = if amend { " ✓ Amend ".to_string() } else { format!(" ✓ Commit ({staged}) ") };
     let can = amend || staged > 0;
-    let parts = vec![
+    let mut parts = vec![
         (
             commit_label,
             action_style(if can && !ai_pending { Emphasis::Primary(ADD) } else { Emphasis::Disabled }),
@@ -668,5 +678,16 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
             None,
         ),
     ];
+    // Close up the gaps when the buttons would not fit otherwise (they pad themselves).
+    let buttons_w: usize = parts[..5].iter().map(|(l, ..)| l.width()).sum();
+    let over = buttons_w.saturating_sub(btn_row.width as usize);
+    let gap = " ".repeat(2_usize.saturating_sub(over.div_ceil(2)));
+    parts[1].0 = gap.clone();
+    parts[3].0 = gap;
+    // The key hint, and the gap before it, only when it can be read whole.
+    let total: usize = parts.iter().map(|(l, ..)| l.width()).sum();
+    if parts[6].0.is_empty() || total > btn_row.width as usize {
+        parts.truncate(5);
+    }
     draw_spans(f, &mut app.hits, btn_row.x, btn_row.y, btn_row.x + btn_row.width, &parts);
 }
