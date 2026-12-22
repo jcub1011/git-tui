@@ -1,20 +1,19 @@
-# Push a tag like v0.1.0 (matching the version in Cargo.toml) to build the Windows installer and
-# put it in a draft GitHub Release. Nothing is public until the draft is published by hand.
+# Releases are only ever started by hand:
 #
-# Running the workflow manually builds and tests the same files, but only keeps them as a
-# workflow artifact.
+# 1. Set the new version in Cargo.toml, then run this workflow from the Actions tab.
+# 2. When the build finishes, download "release-files" from the run page and test the installer.
+# 3. Approve the run to create the v<version> tag and publish those same files as a GitHub Release,
+#    or reject it to publish nothing.
+#
+# The pause comes from the "release" environment in the repository settings, which must have
+# required reviewers. The build stops early if it doesn't.
 name: Release
 
 on:
-  push:
-    tags: ["v*"]
   workflow_dispatch:
 
 permissions:
   contents: read
-
-concurrency:
-  group: release-${{ github.ref }}
 
 env:
   TARGET: x86_64-pc-windows-msvc
@@ -28,10 +27,27 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # To read the environment's protection rules.
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       # Link the C runtime statically, so users don't need the Visual C++ Redistributable.
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
+      # Without required reviewers, the publish job would run without waiting for approval.
+      - name: Check the approval gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $response = gh api "repos/$env:GITHUB_REPOSITORY/environments/release"
+          if ($LASTEXITCODE) { throw 'Could not read the "release" environment. Create it in Settings > Environments.' }
+          $environment = $response | ConvertFrom-Json
+          if ($environment.protection_rules.type -notcontains 'required_reviewers') {
+            throw 'The "release" environment has no required reviewers. Add them in Settings > Environments.'
+          }
+
       - uses: actions/checkout@v7
 
       - name: Install Rust
@@ -41,14 +57,16 @@ jobs:
           rustup default stable
 
       - name: Read and check the version
+        id: version
         run: |
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $version = $metadata.packages[0].version
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
-            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml"
-          }
+          $existing = git ls-remote --tags origin "refs/tags/v$version"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ($existing) { throw "v$version already exists; bump the version in Cargo.toml" }
           "VERSION=$version" >> $env:GITHUB_ENV
+          "version=$version" >> $env:GITHUB_OUTPUT
 
       - name: Test
         run: cargo test --locked --target $env:TARGET
@@ -104,9 +122,9 @@ jobs:
           path: dist/
           if-no-files-found: error
 
-  draft-release:
-    if: github.event_name == 'push'
+  publish:
     needs: build
+    environment: release # Waits here for approval.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -114,25 +132,23 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ github.ref_name }}
+      TAG: v${{ needs.build.outputs.version }}
     steps:
       - uses: actions/download-artifact@v8
         with:
           name: release-files
           path: dist
 
-      - name: Create the draft release
+      - name: Tag and publish the release
         shell: bash
         run: |
-          # When the workflow is run again, refresh the draft, but never touch a published release.
-          if draft=$(gh release view "$TAG" --json isDraft --jq .isDraft 2>/dev/null); then
-            if [ "$draft" != true ]; then
-              echo "::error::$TAG is already published"
-              exit 1
-            fi
-            gh release upload "$TAG" dist/* --clobber
-          else
-            flags=()
-            if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
-            gh release create "$TAG" dist/* --draft --verify-tag --generate-notes --title "git-tui $TAG" "${flags[@]}"
+          # Another run of the same version may have been approved while this one waited.
+          existing=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+          if grep -Fxq "refs/tags/$TAG" <<< "$existing"; then
+            echo "::error::$TAG already exists"
+            exit 1
           fi
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          # Publishing creates the tag on the commit that was built.
+          gh release create "$TAG" dist/* --target "$GITHUB_SHA" --generate-notes --title "git-tui $TAG" "${flags[@]}"
