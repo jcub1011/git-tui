@@ -3086,3 +3086,161 @@ fn auto_fetch_settings_form() {
     assert_eq!((saved.interval_minutes, saved.parallel), (15, 3));
     assert!(h.app.auto_fetch.next_sweep.is_some());
 }
+
+// ----- History selection follows the checked-out branch -----
+
+/// What is selected in History: "WIP" or the commit's subject. The detail pane must agree.
+fn selected(h: &Harness) -> String {
+    use crate::app::view::DetailMode;
+    let v = h.app.view.as_ref().unwrap();
+    assert_eq!(v.pending_select, None);
+    match (v.selected_commit(), &v.detail) {
+        (Some(c), DetailMode::Commit(d)) if d.oid == c.oid => c.summary.clone(),
+        (None, DetailMode::Wip) => "WIP".into(),
+        (c, d) => panic!("selected {c:?} but showing {d:?}"),
+    }
+}
+
+/// A clean repo with commits "one", "two", "three" on main, open in a harness.
+fn tip_harness(t: &Path) -> (Harness, std::path::PathBuf) {
+    let repo = t.join("tip");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    setup_repo(&repo);
+    for m in ["one", "two", "three"] {
+        std::fs::write(repo.join("a.txt"), m).unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", m]);
+    }
+    let repo = crate::workspace::registry::normalize_path(&repo);
+    let config_path = t.join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    let mut h = Harness::new(&config_path);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    (h, repo)
+}
+
+fn refresh(h: &mut Harness) {
+    h.app.refresh(false);
+    h.settle();
+}
+
+#[test]
+fn opening_a_repo_selects_the_checked_out_tip() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = tip_harness(t.path());
+    assert_eq!(selected(&h), "three");
+
+    // The older commit selected when leaving is not restored.
+    select_commit(&mut h, 2);
+    assert_eq!(selected(&h), "one");
+    h.app.open_repo(repo.clone());
+    h.settle();
+    assert_eq!(selected(&h), "three");
+
+    // The checked-out branch wins over newer commits on other branches.
+    git(&repo, &["checkout", "-q", "-b", "old", "HEAD~1"]);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    assert_eq!(h.app.view.as_ref().unwrap().commits[0].summary, "three");
+    assert_eq!(selected(&h), "two");
+
+    std::fs::write(repo.join("a.txt"), "edit").unwrap();
+    h.app.open_repo(repo);
+    h.settle();
+    assert_eq!(selected(&h), "WIP");
+}
+
+#[test]
+fn committing_selects_the_new_tip() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = tip_harness(t.path());
+    let commit = |h: &mut Harness, msg: &str| {
+        h.app.view.as_mut().unwrap().message.set_text(msg);
+        h.app.focus = Pane::Message;
+        h.key_mod(KeyCode::Char('s'), KeyModifiers::CONTROL);
+        h.settle();
+    };
+
+    // A partial commit stays on the changes that are left.
+    std::fs::write(repo.join("a.txt"), "4").unwrap();
+    std::fs::write(repo.join("b.txt"), "4").unwrap();
+    git(&repo, &["add", "a.txt"]);
+    refresh(&mut h);
+    commit(&mut h, "four");
+    assert_eq!(h.app.view.as_ref().unwrap().commits[0].summary, "four");
+    assert_eq!(selected(&h), "WIP");
+    assert_eq!(h.app.focus, Pane::Message);
+
+    // Committing the rest selects the commit, and leaves the hidden message box.
+    git(&repo, &["add", "-A"]);
+    refresh(&mut h);
+    commit(&mut h, "five");
+    assert_eq!(selected(&h), "five");
+    assert_eq!(h.app.focus, Pane::Graph);
+
+    // So does a commit made outside the app, even from an older commit.
+    select_commit(&mut h, 3);
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "six"]);
+    refresh(&mut h);
+    assert_eq!(selected(&h), "six");
+}
+
+#[test]
+fn new_changes_are_selected_only_from_a_clean_head() {
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, repo) = tip_harness(t.path());
+    std::fs::write(repo.join("a.txt"), "x").unwrap();
+    refresh(&mut h);
+    assert_eq!(selected(&h), "WIP");
+
+    // Further changes leave the selection alone.
+    select_commit(&mut h, 0);
+    std::fs::write(repo.join("b.txt"), "x").unwrap();
+    refresh(&mut h);
+    assert_eq!(selected(&h), "three");
+
+    // Losing the WIP row keeps a selected commit, and moves off the WIP row to HEAD.
+    git(&repo, &["stash", "-q", "-u"]);
+    refresh(&mut h);
+    assert_eq!(selected(&h), "three");
+    std::fs::write(repo.join("a.txt"), "y").unwrap();
+    refresh(&mut h);
+    assert_eq!(selected(&h), "WIP");
+    git(&repo, &["checkout", "-q", "--", "a.txt"]);
+    refresh(&mut h);
+    assert_eq!(selected(&h), "three");
+
+    // An older commit stays selected.
+    select_commit(&mut h, 1);
+    std::fs::write(repo.join("a.txt"), "z").unwrap();
+    refresh(&mut h);
+    assert_eq!(selected(&h), "two");
+}
+
+#[test]
+fn refs_and_status_can_land_in_either_order() {
+    use crate::event::JobMsg;
+    for refs_first in [true, false] {
+        let t = tempfile::tempdir().unwrap();
+        let (mut h, repo) = tip_harness(t.path());
+        std::fs::write(repo.join("a.txt"), "4").unwrap();
+        refresh(&mut h);
+        assert_eq!(selected(&h), "WIP");
+        git(&repo, &["commit", "-q", "-am", "four"]);
+
+        let v = h.app.view.as_mut().unwrap();
+        v.refresh_jobs = 2;
+        let (epoch, seq) = (v.epoch, v.refresh_seq);
+        let refs = JobMsg::Refs { epoch, result: Ok(crate::git::read::refs(&repo).unwrap()) };
+        let status = JobMsg::Status { epoch, seq, result: Ok(crate::git::read::status(&repo).unwrap()) };
+        for job in if refs_first { [refs, status] } else { [status, refs] } {
+            h.app.handle_event(AppEvent::Job(job));
+        }
+        h.settle();
+        assert_eq!(selected(&h), "four", "refs first: {refs_first}");
+    }
+}

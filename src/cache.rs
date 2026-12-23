@@ -16,7 +16,6 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime};
 
 use anyhow::Result;
-use git2::Oid;
 use serde::{Deserialize, Serialize};
 
 use crate::git::read::{CommitRow, RefsData, RepoSummary, StatusData};
@@ -84,9 +83,6 @@ pub struct RepoSnapshot {
     pub status: StatusData,
     /// The newest commits, in the order `git log` gave them.
     pub commits: Vec<CommitRow>,
-    /// The commit that was selected in the history.
-    #[serde(with = "crate::git::oid_serde::opt")]
-    pub selected: Option<Oid>,
 }
 
 pub fn snapshot_path(dir: &Path, repo: &Path) -> PathBuf {
@@ -240,6 +236,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 mod tests {
     use super::*;
     use crate::git::read::{FileEntry, HeadInfo, LocalBranch, RepoOpState, StashInfo};
+    use git2::Oid;
 
     fn oid(c: char) -> Oid {
         Oid::from_str(&c.to_string().repeat(40)).unwrap()
@@ -286,7 +283,7 @@ mod tests {
                 summary: "root".into(),
             },
         ];
-        RepoSnapshot { version: VERSION, path: path.to_path_buf(), refs, status, commits, selected: Some(oid('b')) }
+        RepoSnapshot { version: VERSION, path: path.to_path_buf(), refs, status, commits }
     }
 
     #[test]
@@ -304,7 +301,6 @@ mod tests {
         assert_eq!(s.status.staged[0].old_path.as_deref(), Some("old.txt"));
         assert_eq!(s.commits[0].parents.as_slice(), [oid('b'), oid('c')]);
         assert!(s.commits[1].parents.is_empty());
-        assert_eq!(s.selected, Some(oid('b')));
         // Paths are compared the way the registry compares them.
         if cfg!(windows) {
             assert!(load_snapshot(t.path(), &t.path().join("repo")).is_some());

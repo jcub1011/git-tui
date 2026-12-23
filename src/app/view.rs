@@ -490,13 +490,7 @@ impl RepoView {
         self.refs_signature = self.compute_refs_signature();
         self.rebuild_ref_rows();
         self.rebuild_labels();
-        if let Some(oid) = snap.selected
-            && let Some(i) = self.commits.iter().position(|c| c.oid == oid)
-        {
-            self.graph.sel = i + usize::from(self.has_wip_row());
-            self.graph.offset = self.graph.sel;
-            self.pending_select = Some(oid);
-        }
+        self.select_tip();
         self.rebuild_detail_rows();
     }
 
@@ -508,7 +502,6 @@ impl RepoView {
             refs: self.refs.clone()?,
             status: if self.status_loaded { self.status_base.clone() } else { return None },
             commits: self.commits.iter().take(max_commits).cloned().collect(),
-            selected: self.selected_commit().map(|c| c.oid),
         })
     }
 
@@ -537,6 +530,50 @@ impl RepoView {
 
     pub fn selected_commit(&self) -> Option<&CommitRow> {
         self.graph_commit_index(self.graph.sel).and_then(|i| self.commits.get(i))
+    }
+
+    pub fn head_oid(&self) -> Option<Oid> {
+        self.refs.as_ref().and_then(|r| r.head_oid)
+    }
+
+    /// Select a commit and scroll it into view. Returns false if it is not loaded.
+    pub fn select_loaded(&mut self, oid: Oid) -> bool {
+        let Some(i) = self.commits.iter().position(|c| c.oid == oid) else { return false };
+        self.graph.sel = i + usize::from(self.has_wip_row());
+        let h = self.graph.height.max(1);
+        if self.graph.sel < self.graph.offset || self.graph.sel >= self.graph.offset + h {
+            self.graph.offset = self.graph.sel.saturating_sub(h / 2);
+        }
+        true
+    }
+
+    /// Whether the selection is on the tip of the checked-out branch: the uncommitted changes
+    /// when there are any, else the HEAD commit (or that commit is about to be selected).
+    pub fn at_tip(&self) -> bool {
+        if self.pending_select.is_some() {
+            return self.pending_select == self.head_oid();
+        }
+        if self.has_wip_row() {
+            return self.graph.sel == 0;
+        }
+        self.selected_commit().is_none_or(|c| Some(c.oid) == self.head_oid())
+    }
+
+    /// Select the tip (see [`Self::at_tip`]). A HEAD commit that is not loaded yet is left in
+    /// `pending_select` for the history reload to find.
+    pub fn select_tip(&mut self) {
+        self.pending_select = None;
+        match self.head_oid() {
+            Some(oid) if !self.has_wip_row() => {
+                if !self.select_loaded(oid) {
+                    self.pending_select = Some(oid);
+                }
+            }
+            _ => {
+                self.graph.sel = 0;
+                self.graph.offset = 0;
+            }
+        }
     }
 
     /// Rebuild the displayed status from `status_base` and the pending stages/unstages, then

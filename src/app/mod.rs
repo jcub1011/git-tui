@@ -645,7 +645,7 @@ impl App {
         if let Some(snap) = self.cache_dir.as_deref().and_then(|d| cache::load_snapshot(d, &path)) {
             view.hydrate(snap);
         }
-        let hydrated = view.selected_commit().is_some();
+        let hydrated = view.pending_select.is_none() && view.selected_commit().is_some();
         self.view = Some(view);
         self.config.ui.last_repo = Some(path.clone());
         self.save_config();
@@ -787,10 +787,30 @@ impl App {
         }
     }
 
+    /// Select the tip of the checked-out branch: its uncommitted changes, else its HEAD commit.
+    fn follow_tip(&mut self) {
+        let Some(v) = &mut self.view else { return };
+        v.select_tip();
+        if v.pending_select.is_none() {
+            self.on_graph_select();
+        }
+        // Leave a pane that is no longer shown, unless a commit message is being written.
+        let Some(v) = &self.view else { return };
+        if self.focus == Pane::Diff && v.diff.is_none() {
+            self.focus = Pane::Detail;
+        } else if self.focus == Pane::Message && !matches!(v.detail, DetailMode::Wip) && v.message.is_blank() {
+            self.focus = Pane::Graph;
+        }
+    }
+
     /// React to a graph selection change.
     pub fn on_graph_select(&mut self) {
         self.maybe_load_more();
         let Some(v) = &mut self.view else { return };
+        // A selection made while history reloads replaces the one waiting for it.
+        if v.pending_select.is_some() && !v.commits.is_empty() {
+            v.pending_select = v.selected_commit().map(|c| c.oid);
+        }
         match v.selected_commit().map(|c| c.oid) {
             None => {
                 if !matches!(v.detail, DetailMode::Wip) {
@@ -1355,6 +1375,7 @@ impl App {
         if v.epoch != epoch {
             return;
         }
+        let old_head = v.head_oid();
         match result {
             Ok(r) => {
                 v.refs = Some(r);
@@ -1375,8 +1396,19 @@ impl App {
         };
         v.refs_signature = sig;
 
+        // Before the reload, which otherwise keeps the current commit selected.
+        if v.head_oid() != old_head {
+            self.follow_tip();
+        }
         if reload_log {
             self.load_log(true);
+        } else if let Some(v) = &self.view
+            && v.pending_select.is_some()
+            && !v.log_loading
+        {
+            // The history already read does not reach the new HEAD: page on, or read it again.
+            let reset = !v.log_more;
+            self.load_log(reset);
         }
         self.update_open_summary();
         self.maybe_save_snapshot();
@@ -1389,6 +1421,7 @@ impl App {
             return;
         }
         let had_wip = v.has_wip_row();
+        let at_tip = v.at_tip();
         match result {
             Ok(s) => {
                 v.status_base = s;
@@ -1401,20 +1434,20 @@ impl App {
         v.status_fresh = true;
         v.pending_index.retain(|p| p.settle_seq.is_none_or(|s| s > seq));
         v.recompute_status_only();
-        // Keep the same commit selected when the WIP row appears or disappears.
+        // When the WIP row appears or disappears, a selection at the tip moves to the new tip;
+        // any other commit stays selected.
         let has_wip = v.has_wip_row();
-        if had_wip != has_wip && !v.commits.is_empty() {
-            if has_wip {
-                if !(v.graph.sel == 0 && matches!(v.detail, DetailMode::Wip)) {
-                    v.graph.sel += 1;
-                }
-            } else {
-                v.graph.sel = v.graph.sel.saturating_sub(1);
-            }
+        let wip_changed = had_wip != has_wip;
+        if wip_changed && !at_tip && !v.commits.is_empty() {
+            v.graph.sel = if has_wip { v.graph.sel + 1 } else { v.graph.sel.saturating_sub(1) };
         }
         if matches!(v.detail, DetailMode::Wip) {
             v.rebuild_detail_rows();
         }
+        if wip_changed && at_tip {
+            self.follow_tip();
+        }
+        let Some(v) = &mut self.view else { return };
 
         // Reload or close an open working-tree diff.
         let mut reload_diff = false;
@@ -1483,15 +1516,9 @@ impl App {
         }
         v.log_more = more;
         v.log_fresh = true;
-        let wip = usize::from(v.has_wip_row());
         if let Some(oid) = v.pending_select {
-            if let Some(i) = v.commits.iter().position(|c| c.oid == oid) {
+            if v.select_loaded(oid) {
                 v.pending_select = None;
-                v.graph.sel = i + wip;
-                let h = v.graph.height.max(1);
-                if v.graph.sel < v.graph.offset || v.graph.sel >= v.graph.offset + h {
-                    v.graph.offset = v.graph.sel.saturating_sub(h / 2);
-                }
                 self.on_graph_select();
                 return;
             } else if more {

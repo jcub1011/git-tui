@@ -417,7 +417,6 @@ fn bench_large_repo() {
         refs: refs.clone(),
         status: status.clone(),
         commits: first.clone(),
-        selected: None,
     };
     let t3 = Instant::now();
     crate::cache::save_snapshot(dir.path(), &snap).unwrap();
