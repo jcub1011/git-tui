@@ -261,6 +261,7 @@ mod tests {
             stashes: vec![StashInfo { index: 0, message: "wip".into(), oid: oid('c') }],
             worktrees: Vec::new(),
             submodules: Vec::new(),
+            needs_init: Vec::new(),
         };
         let status = StatusData {
             unstaged: vec![FileEntry { path: "a.txt".into(), old_path: None, kind: 'M' }],

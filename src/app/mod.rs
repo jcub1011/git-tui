@@ -526,6 +526,7 @@ impl App {
         }
         self.forget_cached(path);
         self.auto_fetch.forget(path);
+        self.forget_submodule_decline(path);
         registry::remove(&mut self.config, path);
         self.entries.retain(|e| !registry::same_path(&e.path, path));
         self.save_config();
@@ -1163,6 +1164,7 @@ impl App {
             self.refresh_all_summaries();
         }
         self.auto_fetch_tick();
+        self.maybe_prompt_submodules();
     }
 
     fn handle_job(&mut self, job: JobMsg) {
@@ -1337,6 +1339,7 @@ impl App {
             JobMsg::Deleted { path, result } => match result {
                 Ok(()) => {
                     self.forget_cached(&path);
+                    self.forget_submodule_decline(&path);
                     registry::remove(&mut self.config, &path);
                     self.entries.retain(|e| !registry::same_path(&e.path, &path));
                     self.save_config();
@@ -1413,6 +1416,59 @@ impl App {
         self.update_open_summary();
         self.maybe_save_snapshot();
         self.refresh_job_done();
+        self.maybe_prompt_submodules();
+    }
+
+    /// Offer, once per open, to initialize the open repo's uninitialized submodules. Waits for
+    /// refs read from disk (not the cache), and until the dialog would not interrupt another
+    /// dialog or typing in the commit message.
+    fn maybe_prompt_submodules(&mut self) {
+        const SHOWN: usize = 8;
+        if !self.modals.is_empty() || self.focus == Pane::Message {
+            return;
+        }
+        let Some(v) = &mut self.view else { return };
+        if !v.submodule_prompt_pending || !v.refs_fresh || v.refs_error.is_some() {
+            return;
+        }
+        let Some(refs) = &v.refs else { return };
+        v.submodule_prompt_pending = false;
+        let (path, subs) = (v.path.clone(), &refs.needs_init);
+        if subs.is_empty() || self.config.ui.submodule_prompt_declined.iter().any(|p| registry::same_path(p, &path)) {
+            return;
+        }
+        let mut lines = vec!["These submodules are not initialized:".to_string()];
+        lines.extend(subs.iter().take(SHOWN).map(|s| format!("  {s}")));
+        if subs.len() > SHOWN {
+            lines.push(format!("  … and {} more", subs.len() - SHOWN));
+        }
+        lines.push("Initialize them now, with any nested inside them?".into());
+        lines.push(String::new());
+        lines.push("If not, you won't be asked again for this repo.".into());
+        lines.push("Right-click it in Repos to do this later.".into());
+        let action = actions::Action::run(crate::git::ops::submodule_init(&path, subs), &path);
+        self.modals.push(Modal::Confirm(modal::Confirm {
+            title: "Initialize Submodules".into(),
+            lines,
+            danger: false,
+            require: None,
+            input: Default::default(),
+            action,
+            ok_label: "Initialize".into(),
+            cancel_label: "Not Now".into(),
+            on_cancel: Some(actions::Action::DeclineSubmoduleInit(path)),
+        }));
+    }
+
+    pub fn decline_submodule_init(&mut self, path: PathBuf) {
+        self.forget_submodule_decline(&path);
+        self.config.ui.submodule_prompt_declined.push(path);
+        self.save_config();
+    }
+
+    /// Ask about submodules again if a repo at `path` is opened. The caller saves the config.
+    fn forget_submodule_decline(&mut self, path: &Path) {
+        self.config.ui.submodule_prompt_declined.retain(|p| !registry::same_path(p, path));
     }
 
     fn apply_status(&mut self, epoch: u64, seq: u64, result: Result<read::StatusData, String>) {

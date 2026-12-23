@@ -328,7 +328,7 @@ fn draw_confirm(f: &mut Frame, app: &mut App, area: Rect, c: &mut crate::app::mo
         by,
         &[
             (format!(" {} ", c.ok_label), ModalHit::Ok, primary(c.danger, ok)),
-            (" Cancel ".into(), ModalHit::Cancel, action_style(Emphasis::Normal)),
+            (format!(" {} ", c.cancel_label), ModalHit::Cancel, action_style(Emphasis::Normal)),
         ],
     );
 }
@@ -684,6 +684,7 @@ const HELP: &[(&str, &str)] = &[
     ("x / D", "remove from list (keep files) · delete from disk (confirms)"),
     ("R", "set an alias for the clone or group (display name only)"),
     ("f / p / o / t", "fetch · pull · open folder · open terminal"),
+    ("right-click repo", "Initialize Submodules, when it has any that are not (also offered when it is opened)"),
     ("right-click title", "Auto-Fetch Settings… sets how often repos are fetched in the background"),
     ("", ""),
     ("", "BRANCHES"),

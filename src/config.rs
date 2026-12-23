@@ -89,6 +89,8 @@ pub struct UiConfig {
     pub collapsed_change_sections: Vec<String>,
     pub last_clone_parent: Option<PathBuf>,
     pub last_repo: Option<PathBuf>,
+    /// Repos whose offer to initialize submodules was declined; they are not asked about again.
+    pub submodule_prompt_declined: Vec<PathBuf>,
     /// Azure DevOps organizations browsed for repos, most recent first.
     pub azure_orgs: Vec<String>,
     pub history: HistoryColumns,
@@ -147,6 +149,7 @@ impl Default for UiConfig {
             collapsed_change_sections: Vec::new(),
             last_clone_parent: None,
             last_repo: None,
+            submodule_prompt_declined: Vec::new(),
             azure_orgs: Vec::new(),
             history: HistoryColumns::default(),
             priority_branches: crate::app::branch_tree::default_priority(),

@@ -99,6 +99,8 @@ pub enum Action {
         path: PathBuf,
         worktree_of: Option<PathBuf>,
     },
+    /// Stop offering to initialize the submodules of the repo at this path.
+    DeclineSubmoduleInit(PathBuf),
     ToggleGroup(String),
     FetchGroup(String),
     OpenExplorer(PathBuf),
@@ -196,6 +198,8 @@ impl App {
                     input: TextInput::default(),
                     action: *then,
                     ok_label: ok,
+                    cancel_label: "Cancel".into(),
+                    on_cancel: None,
                 }));
             }
             Action::OpenForm(kind) => self.open_form(kind),
@@ -207,6 +211,7 @@ impl App {
             Action::RemoveRepo(p) => self.remove_repo(&p),
             Action::DeleteRepoAsk(p) => self.ask_delete_repo(p),
             Action::DeleteRepo { path, worktree_of } => self.delete_repo(path, worktree_of),
+            Action::DeclineSubmoduleInit(p) => self.decline_submodule_init(p),
             Action::ToggleGroup(key) => {
                 if !self.collapsed_groups.remove(&key) {
                     self.collapsed_groups.insert(key);

@@ -3276,3 +3276,132 @@ fn refs_and_status_can_land_in_either_order() {
         assert_eq!(selected(&h), "four", "refs first: {refs_first}");
     }
 }
+
+/// A clone with two uninitialized submodules, registered in a config next to it.
+fn submodule_clone(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    for name in ["lib", "super"] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init", "-q", "-b", "main"]);
+        setup_repo(&dir);
+        std::fs::write(dir.join("x"), "x\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-q", "-m", "root"]);
+    }
+    let sup = root.join("super");
+    let url = root.join("lib").to_string_lossy().replace('\\', "/");
+    for p in ["deps/one", "deps/two"] {
+        git(&sup, &["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, p]);
+    }
+    git(&sup, &["commit", "-q", "-m", "submodules"]);
+    git(root, &["clone", "-q", &sup.to_string_lossy(), "copy"]);
+    let repo = crate::workspace::registry::normalize_path(&root.join("copy"));
+    let config_path = root.join("cfg").join("config.toml");
+    let mut cfg = crate::config::Config::default();
+    crate::workspace::registry::add(&mut cfg, &repo).unwrap();
+    cfg.save(&config_path).unwrap();
+    (config_path, repo)
+}
+
+fn submodule_menu_label(h: &mut Harness, repo: &Path) -> Option<String> {
+    let row = h
+        .app
+        .tree_rows
+        .iter()
+        .position(
+            |r| matches!(r, crate::workspace::tree::TreeRow::Clone { entry, .. } if h.app.entries[*entry].path == repo),
+        )
+        .unwrap();
+    h.click_hit(Hit::TreeRow(row), MouseButton::Right);
+    let Some(Modal::Menu(m)) = h.app.modals.pop() else { panic!("no menu") };
+    m.items.into_iter().map(|i| i.label).find(|l| l.starts_with("Initialize Submodules"))
+}
+
+#[test]
+fn offers_to_initialize_submodules_on_open() {
+    use crate::app::actions::Action;
+    let t = tempfile::tempdir().unwrap();
+    let (config, repo) = submodule_clone(t.path());
+    let mut h = Harness::new(&config);
+    assert_eq!(submodule_menu_label(&mut h, &repo).as_deref(), Some("Initialize Submodules (2)"));
+
+    h.app.open_repo(repo.clone());
+    h.settle();
+    let screen = h.draw();
+    for s in ["Initialize Submodules", "deps/one", "deps/two", "Not Now"] {
+        assert!(screen.contains(s), "{s} missing:\n{screen}");
+    }
+
+    // Accept. Local-path submodules need the file protocol allowed.
+    let Some(Modal::Confirm(c)) = h.app.modals.last_mut() else { panic!("no dialog") };
+    let Action::Run { op, .. } = &mut c.action else { panic!("not an op") };
+    assert!(op.cmds[0].args.ends_with(&["--".into(), "deps/one".into(), "deps/two".into()]));
+    op.cmds[0].args.splice(0..0, ["-c".to_string(), "protocol.file.allow=always".to_string()]);
+    h.key(KeyCode::Enter);
+    h.settle();
+    assert!(h.app.modals.is_empty());
+    assert!(repo.join("deps/one/x").exists() && repo.join("deps/two/x").exists());
+    assert!(h.app.view.as_ref().unwrap().refs.as_ref().unwrap().submodules.iter().all(|s| s.initialized));
+    assert!(h.app.config.ui.submodule_prompt_declined.is_empty());
+
+    // Nothing left to offer.
+    assert_eq!(submodule_menu_label(&mut h, &repo), None);
+    h.app.open_repo(repo);
+    h.settle();
+    assert!(h.app.modals.is_empty());
+}
+
+#[test]
+fn declining_submodules_is_remembered() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, repo) = submodule_clone(t.path());
+    let mut h = Harness::new(&config);
+    for how in ["esc", "n", "button"] {
+        h.app.config.ui.submodule_prompt_declined.clear();
+        h.app.open_repo(repo.clone());
+        h.settle();
+        assert!(matches!(h.app.modals.last(), Some(Modal::Confirm(_))), "{how}");
+        match how {
+            "esc" => h.key(KeyCode::Esc),
+            "n" => h.key(KeyCode::Char('n')),
+            _ => h.click_hit(Hit::Modal(crate::ui::hit::ModalHit::Cancel), MouseButton::Left),
+        }
+        assert!(h.app.modals.is_empty(), "{how}");
+        assert_eq!(h.app.config.ui.submodule_prompt_declined, std::slice::from_ref(&repo), "{how}");
+    }
+
+    h.app.open_repo(repo.clone());
+    h.settle();
+    assert!(h.app.modals.is_empty());
+    drop(h);
+    let mut h = Harness::new(&config);
+    h.app.open_repo(repo.clone());
+    h.settle();
+    assert!(h.app.modals.is_empty());
+
+    // Still available from the menu, and removing the repo forgets the answer.
+    assert!(submodule_menu_label(&mut h, &repo).is_some());
+    h.app.dispatch(crate::app::actions::Action::RemoveRepo(repo));
+    assert!(h.app.config.ui.submodule_prompt_declined.is_empty());
+}
+
+#[test]
+fn submodule_offer_waits_its_turn() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, repo) = submodule_clone(t.path());
+    let mut h = Harness::new(&config);
+    h.app.open_repo(repo);
+    h.app.dispatch(crate::app::actions::Action::Help);
+    h.settle();
+    h.app.tick();
+    assert!(matches!(h.app.modals[..], [Modal::Help { .. }]));
+
+    h.key(KeyCode::Esc);
+    h.app.focus = Pane::Message;
+    h.app.tick();
+    assert!(h.app.modals.is_empty());
+
+    h.app.focus = Pane::Graph;
+    h.app.tick();
+    assert!(matches!(h.app.modals[..], [Modal::Confirm(_)]));
+}

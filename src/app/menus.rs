@@ -106,10 +106,10 @@ impl App {
                     items.push(MenuItem::new("Open", Action::OpenRepo(p.clone())));
                     items.push(MenuItem::new("Fetch", Action::run(ops::fetch_all(&p), &p)));
                     items.push(MenuItem::new("Pull", Action::run(ops::pull(&p), &p)));
+                    let repo = git2::Repository::open(&p).ok();
+                    items.extend(repo.as_ref().and_then(|r| submodule_init_item(r, &p)));
                     items.push(MenuItem::sep());
-                    if let Some(u) =
-                        git2::Repository::open(&p).ok().and_then(|r| crate::git::read::primary_remote_url(&r))
-                    {
+                    if let Some(u) = repo.as_ref().and_then(crate::git::read::primary_remote_url) {
                         items.push(MenuItem::new("Clone Another Copy…", Action::CloneLike(u)));
                     }
                     items.push(MenuItem::new("Open in File Explorer", Action::OpenExplorer(p.clone())));
@@ -136,6 +136,8 @@ impl App {
                 let main = self.entries[entry].path.clone();
                 if let Some(w) = self.entries[entry].summary.as_ref().and_then(|s| s.worktrees.get(wt)).cloned() {
                     items.push(MenuItem::new("Open", Action::OpenRepo(w.path.clone())));
+                    let repo = git2::Repository::open(&w.path).ok();
+                    items.extend(repo.as_ref().and_then(|r| submodule_init_item(r, &w.path)));
                     items.push(MenuItem::new("Open in File Explorer", Action::OpenExplorer(w.path.clone())));
                     items.push(MenuItem::new("Open Terminal Here", Action::OpenTerminal(w.path.clone())));
                     items.push(MenuItem::sep());
@@ -791,6 +793,17 @@ impl App {
     pub fn repo_state(&self) -> RepoOpState {
         self.view.as_ref().and_then(|v| v.refs.as_ref()).map(|r| r.state).unwrap_or(RepoOpState::Clean)
     }
+}
+
+/// "Initialize Submodules (N)" for the repo at `path`, when it has any to initialize.
+fn submodule_init_item(repo: &git2::Repository, path: &std::path::Path) -> Option<MenuItem> {
+    let subs = crate::git::read::uninitialized_submodules(repo);
+    (!subs.is_empty()).then(|| {
+        MenuItem::new(
+            format!("Initialize Submodules ({})", subs.len()),
+            Action::run(ops::submodule_init(path, &subs), path),
+        )
+    })
 }
 
 fn worktree_remove_item(main: &std::path::Path, wt_path: &str) -> MenuItem {

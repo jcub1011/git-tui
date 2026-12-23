@@ -702,6 +702,13 @@ impl App {
     pub fn confirm_accepted(&mut self, action: Action) {
         self.dispatch(action);
     }
+
+    /// The confirm dialog was dismissed.
+    pub fn confirm_canceled(&mut self, action: Option<Action>) {
+        if let Some(a) = action {
+            self.dispatch(a);
+        }
+    }
 }
 
 /// The Name and Email fields as global mode shows them.

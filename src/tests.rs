@@ -385,6 +385,44 @@ fn worktrees_and_submodules() {
     assert!(refs.submodules[0].initialized);
 }
 
+#[test]
+fn initializes_only_uninitialized_submodules() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = new_repo(t.path(), "lib");
+    write(&lib, "lib.txt", "lib\n");
+    commit_all(&lib, "lib init");
+    let allow = ["-c".to_string(), "protocol.file.allow=always".to_string()];
+
+    let r = new_repo(t.path(), "r");
+    write(&r, "f.txt", "a\n");
+    for p in ["deps/one", "deps/two", "deps/skipped"] {
+        let mut add = ops::submodule_add(&r, &lib.to_string_lossy(), p);
+        add.cmds[0].args.splice(0..0, allow.clone());
+        run_op(add);
+    }
+    // One submodule opts out of updates, and one entry has no commit recorded for it.
+    let mut modules = std::fs::read_to_string(r.join(".gitmodules")).unwrap();
+    modules = modules.replace("path = deps/skipped", "path = deps/skipped\n\tupdate = none");
+    modules.push_str("[submodule \"stale\"]\n\tpath = deps/stale\n\turl = ../lib\n");
+    write(&r, ".gitmodules", &modules);
+    commit_all(&r, "add submodules");
+    assert!(read::refs(&r).unwrap().needs_init.is_empty());
+
+    run_op(ops::clone(t.path(), &r.to_string_lossy(), "copy", None));
+    let copy = t.path().join("copy");
+    let mut subs = read::refs(&copy).unwrap().needs_init;
+    subs.sort();
+    assert_eq!(subs, ["deps/one", "deps/two"]);
+
+    for (path, left) in [("deps/one", vec!["deps/two"]), ("deps/two", vec![])] {
+        let mut init = ops::submodule_init(&copy, &[path.to_string()]);
+        init.cmds[0].args.splice(0..0, allow.clone());
+        run_op(init);
+        assert!(copy.join(path).join("lib.txt").exists());
+        assert_eq!(read::uninitialized_submodules(&read::open(&copy).unwrap()), left);
+    }
+}
+
 /// Performance check against a large repository. Run with:
 /// `GIT_TUI_BENCH_REPO=<path> cargo test --release bench_large_repo -- --ignored --nocapture`
 #[test]

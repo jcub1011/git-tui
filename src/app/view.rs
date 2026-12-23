@@ -404,6 +404,9 @@ pub struct RepoView {
     /// Which reads have landed since the repo was opened; once all have, the view is saved
     /// to the cache.
     pub refs_fresh: bool,
+    /// Whether to offer to initialize submodules has yet to be decided for this open (see
+    /// [`super::App::maybe_prompt_submodules`]).
+    pub submodule_prompt_pending: bool,
     pub status_fresh: bool,
     pub log_fresh: bool,
     pub snapshot_saved: bool,
@@ -466,6 +469,7 @@ impl RepoView {
             log_started_for_open: false,
             stale_status: false,
             refs_fresh: false,
+            submodule_prompt_pending: true,
             status_fresh: false,
             log_fresh: false,
             snapshot_saved: false,

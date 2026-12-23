@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use git2::{
     BranchType, Delta, DiffFindOptions, DiffOptions, ObjectType, Oid, Repository, RepositoryState, Status,
-    StatusOptions, SubmoduleIgnore, SubmoduleStatus,
+    StatusOptions, SubmoduleIgnore, SubmoduleStatus, SubmoduleUpdate,
 };
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -260,6 +260,9 @@ pub struct RefsData {
     pub stashes: Vec<StashInfo>,
     pub worktrees: Vec<WorktreeInfo>,
     pub submodules: Vec<SubmoduleInfo>,
+    /// Paths of the submodules to offer to initialize (see [`uninitialized_submodules`]).
+    #[serde(default)]
+    pub needs_init: Vec<String>,
 }
 
 impl RefsData {
@@ -342,6 +345,7 @@ pub fn refs(path: &Path) -> Result<RefsData> {
 
     let worktrees = worktrees(&repo);
     let submodules = submodules(&repo);
+    let needs_init = uninitialized_submodules(&repo);
     let state = RepoOpState::from(repo.state());
 
     let mut stashes = Vec::new();
@@ -350,7 +354,7 @@ pub fn refs(path: &Path) -> Result<RefsData> {
         true
     });
 
-    Ok(RefsData { head, head_oid, state, locals, remotes, tags, stashes, worktrees, submodules })
+    Ok(RefsData { head, head_oid, state, locals, remotes, tags, stashes, worktrees, submodules, needs_init })
 }
 
 pub fn worktrees(repo: &Repository) -> Vec<WorktreeInfo> {
@@ -366,6 +370,21 @@ pub fn worktrees(repo: &Repository) -> Vec<WorktreeInfo> {
         out.push(WorktreeInfo { name: name.to_string(), path, branch, locked, prunable });
     }
     out
+}
+
+/// Paths of the submodules that `git submodule update --init` would check out for the first
+/// time. Leaves out those set to `update = none`, and `.gitmodules` entries that are not in the
+/// index (git fails on them). Does not look for changes inside submodules, so it is quick.
+pub fn uninitialized_submodules(repo: &Repository) -> Vec<String> {
+    let Ok(subs) = repo.submodules() else { return Vec::new() };
+    subs.iter()
+        .filter(|sm| {
+            sm.workdir_id().is_none()
+                && sm.index_id().is_some()
+                && !matches!(sm.update_strategy(), SubmoduleUpdate::None)
+        })
+        .map(|sm| sm.path().to_string_lossy().replace('\\', "/"))
+        .collect()
 }
 
 fn submodules(repo: &Repository) -> Vec<SubmoduleInfo> {

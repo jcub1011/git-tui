@@ -351,6 +351,9 @@ pub struct Confirm {
     pub input: TextInput,
     pub action: Action,
     pub ok_label: String,
+    pub cancel_label: String,
+    /// Run when the dialog is dismissed without accepting.
+    pub on_cancel: Option<Action>,
 }
 
 impl Confirm {

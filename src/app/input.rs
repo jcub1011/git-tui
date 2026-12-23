@@ -822,8 +822,8 @@ impl App {
             Modal::Confirm(mut c) => {
                 let typing = c.require.is_some();
                 match k.code {
-                    KeyCode::Esc => {}
-                    KeyCode::Char('n') if !typing => {}
+                    KeyCode::Esc => self.confirm_canceled(c.on_cancel),
+                    KeyCode::Char('n') if !typing => self.confirm_canceled(c.on_cancel),
                     KeyCode::Enter | KeyCode::Char('y') if !typing || k.code == KeyCode::Enter => {
                         if c.satisfied() {
                             self.confirm_accepted(c.action);
@@ -1405,7 +1405,7 @@ impl App {
             },
             (Modal::Confirm(c), Hit::Modal(h)) => match h {
                 ModalHit::Ok if c.satisfied() => self.confirm_accepted(c.action),
-                ModalHit::Cancel => {}
+                ModalHit::Cancel => self.confirm_canceled(c.on_cancel),
                 _ => self.modals.push(Modal::Confirm(c)),
             },
             (Modal::Log(lv), Hit::Modal(h)) => match h {

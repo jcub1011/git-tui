@@ -389,6 +389,12 @@ pub fn submodule_update(cwd: &Path, path: Option<&str>) -> Op {
     Op::streaming("Update submodules", vec![g(cwd, &args)])
 }
 
+/// Initialize and check out just the submodules at `paths`, and any nested inside them.
+pub fn submodule_init(cwd: &Path, paths: &[String]) -> Op {
+    let args = ["submodule", "update", "--init", "--recursive", "--progress"];
+    Op::streaming("Initialize submodules", vec![g_paths(cwd, &args, paths)])
+}
+
 pub fn submodule_sync(cwd: &Path) -> Op {
     Op::quick("Sync submodules", vec![g(cwd, &["submodule", "sync", "--recursive"])])
 }
