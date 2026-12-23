@@ -107,8 +107,11 @@ impl App {
                 Button::DiscardAll => "Discard every unstaged change, deleting untracked files (confirms)",
                 Button::Commit => "Commit the staged changes (Ctrl+S in the message)",
                 Button::AiGenerate => {
-                    return Some(if self.view.as_ref().is_some_and(|v| v.ai_pending) {
+                    let v = self.view.as_ref();
+                    return Some(if v.is_some_and(|v| v.ai_pending) {
                         "Cancel generating the commit message (Esc in the message)".to_string()
+                    } else if v.is_some_and(|v| !v.amend && v.status.staged.is_empty()) {
+                        "Stage changes to generate a commit message from them. Right-click for AI Settings.".to_string()
                     } else {
                         format!(
                             "Generate a commit message from the staged changes with {} (Ctrl+G). Text already in the box is used as a hint. Right-click for AI Settings.",

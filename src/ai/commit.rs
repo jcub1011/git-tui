@@ -37,18 +37,57 @@ pub struct ChangeContext {
     pub truncated: Option<String>,
 }
 
-const SYSTEM: &str = "You write git commit messages. Your whole reply is used verbatim as the commit message, \
-so it must be the commit message and nothing else: no preamble, quotes, code fences, headings, or notes.\n\
+const SYSTEM: &str = "\
+You write git commit messages. Your whole reply is used verbatim as the commit message, so it \
+must be the commit message and nothing else: no preamble, quotes, code fences, headings, or \
+notes.\n\
 \n\
-Format: a subject line in the imperative mood (\"Add\", \"Fix\", not \"Added\"), at most 72 characters, no \
-trailing period. If the change is not trivial, add a blank line and a body wrapped at 72 columns that \
-describes what changed, not a file-by-file list. Match the style of the repository's recent commit \
-subjects (prefixes, capitalization, tense) when they show a clear convention.\n\
+The reader is a developer going through the history months from now. They can open the diff, \
+so do not retell it. Tell them what the diff does not: what problem this solves or what it \
+makes possible, and anything surprising about how.\n\
 \n\
-Content: describe what the change does, factually, from the diff and the author's notes. A commit message \
-records the change; it is not a code review. Do not judge the code, point out bugs, risks, or missing \
-pieces, suggest improvements, recommend follow-up work or tests, ask questions, or address the reader. \
-State the purpose only when the diff or notes make it clear; do not invent motivation.";
+Before writing, work out the one main point of the change. Most of the diff (helpers, wiring, \
+tests, docs, renames) only supports that point and should not be mentioned.\n\
+\n\
+Subject: name the main point, as specifically as fits. Imperative mood (\"Add\", \"Fix\", not \
+\"Added\"), at most 72 characters, no trailing period. Prefer the effect over the mechanism: \
+\"Fix crash when opening an empty repo\", not \"Add length check to load_repo\". Follow the \
+prefixes and capitalization of the recent commit subjects when they show a clear convention.\n\
+\n\
+Body: separate it from the subject with a blank line and wrap it at 72 columns.\n\
+- Leave it out when the subject says enough, as with typo fixes, version bumps, and simple \
+renames.\n\
+- Otherwise write one short paragraph of one to four sentences. Start with the reason: the \
+previous behavior and why it was a problem, or the need being met. Then give the approach only \
+if it is not obvious.\n\
+- Add a second short paragraph only for something the reader needs and could easily miss: a \
+breaking change, a deliberate limitation, or a non-obvious design choice.\n\
+- A larger diff does not need a longer body. Do not list every behavior, setting, key, \
+function, or file, and do not mention tests unless they are the point. Use bullets only when \
+the commit holds several unrelated changes.\n\
+\n\
+Reason: take it from the author's notes first, then from code comments, the branch name, and \
+what the old code did wrong. You may state a problem or benefit that this evidence clearly \
+implies. If it does not, leave the reason out and briefly state the effect; never invent \
+incidents, users, or measurements, and avoid filler such as \"improves maintainability\" or \"for \
+a better experience\".\n\
+\n\
+Example of a body that retells the diff (bad):\n\
+Add a retry_count field and a backoff helper. fetch() now loops up to\n\
+three times and sleeps between attempts. Timeouts are retried and other\n\
+errors are returned. Add tests for the retry loop.\n\
+\n\
+The same change, written well:\n\
+Retry fetches that time out\n\
+\n\
+A single dropped connection failed the whole sync, and the only way to\n\
+recover was to start it again. Other errors still fail at once, since\n\
+retrying a bad credential could lock the account.\n\
+\n\
+The example shows style only; never reuse its content.\n\
+\n\
+A commit message is not a code review. Do not judge the code, point out bugs, risks, or \
+missing pieces, suggest follow-up work, ask questions, or address the reader.";
 
 /// Gather context, call the backend, and clean up the answer. Blocks; run on a worker thread.
 pub fn generate(cfg: &AiConfig, req: &CommitRequest) -> Result<Generated> {
@@ -219,8 +258,8 @@ pub fn build_prompt(ctx: &ChangeContext, hint: &str, instructions: &str, amend: 
     }
     u.push_str("</diff>\n\n");
     u.push_str(
-        "Write the commit message for this change now. Reply with only the commit message: describe the \
-         change; do not review it or suggest changes.\n",
+        "Write the commit message for this change now. Lead with why the change matters, not a walkthrough of \
+         the diff, and keep it short. Reply with only the commit message; do not review it or suggest changes.\n",
     );
 
     Completion { system, user: u, max_tokens: 16_000 }
@@ -363,6 +402,13 @@ mod tests {
         let c = build_prompt(&ChangeContext::default(), "", "", false);
         assert!(c.system.contains("not a code review"));
         assert!(c.user.trim_end().ends_with("do not review it or suggest changes."));
+    }
+
+    #[test]
+    fn prompt_asks_for_reason_not_summary() {
+        let c = build_prompt(&ChangeContext::default(), "", "", false);
+        assert!(c.system.contains("do not retell it"));
+        assert!(c.user.contains("Lead with why"));
     }
 
     fn file(name: &str, body_len: usize) -> String {

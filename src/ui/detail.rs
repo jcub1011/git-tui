@@ -657,11 +657,17 @@ fn draw_message(app: &mut App, f: &mut Frame, area: Rect) {
         ),
         ("  ".into(), Style::default(), None),
         (
-            if ai_pending { " ✕ Cancel ".into() } else { " ✨ Generate ".into() },
+            // ✨ is a color emoji, which terminals draw at full brightness whatever the style, so the
+            // disabled button uses a plain glyph (padded to the same width) that can be dimmed.
+            match (ai_pending, can) {
+                (true, _) => " ✕ Cancel ".into(),
+                (false, true) => " ✨ Generate ".into(),
+                (false, false) => " ✧  Generate ".into(),
+            },
             action_style(if ai_pending {
                 Emphasis::Tinted(super::DEL)
             } else if can {
-                Emphasis::Quiet
+                Emphasis::Normal
             } else {
                 Emphasis::Disabled
             }),

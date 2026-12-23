@@ -1659,6 +1659,38 @@ fn generate_commit_message_with_ai() {
 }
 
 #[test]
+fn generate_button_is_dimmed_until_something_can_be_committed() {
+    use crate::ui::hit::Button;
+    use crate::ui::{Emphasis, action_style};
+    let t = tempfile::tempdir().unwrap();
+    let (mut h, _repo) = staging_harness(t.path());
+    let check = |h: &mut Harness, enabled: bool| {
+        h.draw();
+        let r = h.app.hits.rect_of(Hit::Button(Button::AiGenerate)).unwrap();
+        let text = rect_text(h, r);
+        assert!(text.contains(if enabled { "✨" } else { "✧" }), "{text}");
+        let want = action_style(if enabled { Emphasis::Normal } else { Emphasis::Disabled });
+        assert_eq!(h.term.backend().buffer()[(r.x + 1, r.y)].fg, want.fg.unwrap());
+        r
+    };
+    let dimmed = check(&mut h, false);
+    // Clicking it only says why nothing happens.
+    h.click_hit(Hit::Button(Button::AiGenerate), MouseButton::Left);
+    assert!(!h.app.view.as_ref().unwrap().ai_pending);
+
+    h.app.dispatch(crate::app::actions::Action::StageAll);
+    h.settle();
+    assert_eq!(check(&mut h, true), dimmed, "the layout must not shift");
+    h.app.dispatch(crate::app::actions::Action::UnstageAll);
+    h.settle();
+    check(&mut h, false);
+
+    // Amending can reword a commit with nothing staged.
+    h.app.view.as_mut().unwrap().amend = true;
+    check(&mut h, true);
+}
+
+#[test]
 fn ai_settings_form_swaps_provider_fields() {
     use crate::config::AiProvider;
     let t = tempfile::tempdir().unwrap();
@@ -2683,7 +2715,7 @@ fn compact_window_gives_history_the_full_width() {
     let bottom = row_text(&h, 52);
     assert!(!bottom.contains("pending") && !bottom.contains("Branches") && bottom.contains("? Help"), "{bottom}");
     let screen = h.draw();
-    assert!(screen.contains("✨") && screen.contains("Generate ") && !screen.contains("Generat…"), "{screen}");
+    assert!(screen.contains("✧") && screen.contains("Generate ") && !screen.contains("Generat…"), "{screen}");
     let r = h.app.hits.rect_of(Hit::Button(Button::AiGenerate)).unwrap();
     assert!(!row_text(&h, r.y).contains('…'), "{}", row_text(&h, r.y));
 
