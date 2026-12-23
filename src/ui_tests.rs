@@ -150,7 +150,7 @@ impl Harness {
                         self.app.handle_event(ev);
                     }
                 }
-                Err(_) if self.app.running.is_empty() => break,
+                Err(_) if self.app.running.is_empty() && self.app.auto_fetch.running.is_empty() => break,
                 Err(_) => {}
             }
             assert!(Instant::now() < deadline, "app did not settle");
@@ -2856,4 +2856,233 @@ fn repo_rows_show_the_branch_only_when_it_fits() {
         assert_eq!(text.contains("feature/long-branch-name-for-testing"), shown, "{text}");
         assert!(!text.contains('…') && text.contains("feature") == shown, "{text}");
     }
+}
+
+/// A bare remote cloned as `names` under `root`, each registered in a config saved with
+/// `auto_fetch`. Returns the config path, a clone to push from, and the registered clones.
+fn auto_fetch_setup(
+    root: &Path,
+    names: &[&str],
+    auto_fetch: crate::config::AutoFetchConfig,
+) -> (std::path::PathBuf, std::path::PathBuf, Vec<std::path::PathBuf>) {
+    let bare = root.join("remote.git");
+    git(root, &["init", "-q", "--bare", "-b", "main", &bare.to_string_lossy()]);
+    let source = root.join("source");
+    git(root, &["clone", "-q", &bare.to_string_lossy(), "source"]);
+    setup_repo(&source);
+    git(&source, &["checkout", "-q", "-B", "main"]);
+    git(&source, &["commit", "-q", "--allow-empty", "-m", "first"]);
+    git(&source, &["push", "-q", "-u", "origin", "main"]);
+    let mut cfg = crate::config::Config { auto_fetch, ..Default::default() };
+    let mut clones = Vec::new();
+    for n in names {
+        git(root, &["clone", "-q", &bare.to_string_lossy(), n]);
+        setup_repo(&root.join(n));
+        clones.push(crate::workspace::registry::normalize_path(&root.join(n)));
+        crate::workspace::registry::add(&mut cfg, &root.join(n)).unwrap();
+    }
+    let config_path = root.join("cfg").join("config.toml");
+    cfg.save(&config_path).unwrap();
+    (config_path, source, clones)
+}
+
+fn push_commit(source: &Path) {
+    git(source, &["commit", "-q", "--allow-empty", "-m", "incoming"]);
+    git(source, &["push", "-q"]);
+}
+
+/// Run the sweep that is due to its end. Returns the repos in the order they started and the
+/// most that ran at once.
+fn run_sweep(h: &mut Harness) -> (Vec<std::path::PathBuf>, usize) {
+    let (mut order, mut most) = (Vec::new(), 0);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        h.app.auto_fetch_tick();
+        let auto = &h.app.auto_fetch;
+        most = most.max(auto.running.len());
+        for p in &auto.running {
+            if !order.contains(p) {
+                order.push(p.clone());
+            }
+        }
+        if auto.running.is_empty() && auto.queue.is_empty() {
+            break;
+        }
+        if let Ok(ev) = h.rx.recv_timeout(Duration::from_millis(100)) {
+            h.app.handle_event(ev);
+        }
+        assert!(Instant::now() < deadline, "the sweep did not finish");
+    }
+    h.settle();
+    (order, most)
+}
+
+fn behind(h: &Harness, repo: &Path) -> usize {
+    h.app.entries[h.app.entry_index(repo).unwrap()].summary.as_ref().unwrap().behind
+}
+
+#[test]
+fn auto_fetch_shows_incoming_commits_quietly() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, source, clones) = auto_fetch_setup(t.path(), &["one", "two", "three"], Default::default());
+    let mut h = Harness::new(&config);
+    h.app.open_repo(clones[1].clone());
+    h.settle();
+    push_commit(&source);
+    h.app.toast = None;
+
+    // Not armed: nothing is fetched.
+    assert!(run_sweep(&mut h).0.is_empty());
+
+    h.app.start_auto_fetch();
+    let (order, most) = run_sweep(&mut h);
+    assert_eq!(order, [clones[1].clone(), clones[0].clone(), clones[2].clone()], "the open repo goes first");
+    assert_eq!(most, 1);
+    for c in &clones {
+        assert_eq!(behind(&h, c), 1, "{}", c.display());
+    }
+    assert!(h.app.modals.is_empty());
+    assert!(h.app.toast.is_none());
+    assert!(h.draw().contains("Pull ↓1"));
+
+    // The next one is not due yet.
+    assert!(run_sweep(&mut h).0.is_empty());
+}
+
+#[test]
+fn auto_fetch_honors_parallel_and_off() {
+    let t = tempfile::tempdir().unwrap();
+    let cfg = crate::config::AutoFetchConfig { interval_minutes: 5, parallel: 2 };
+    let (config, _, clones) = auto_fetch_setup(t.path(), &["one", "two", "three"], cfg);
+    let mut h = Harness::new(&config);
+    h.app.start_auto_fetch();
+    h.app.auto_fetch_tick();
+    assert_eq!((h.app.auto_fetch.running.len(), h.app.auto_fetch.queue.len()), (2, 1));
+    // Its spinner shows, without a status bar label.
+    let screen = h.draw();
+    assert!(screen.contains(&format!("main {}", crate::ui::spin_frame(h.app.spinner))), "{screen}");
+    assert!(!screen.contains("Fetch all"), "{screen}");
+    let (order, most) = run_sweep(&mut h);
+    assert_eq!((order.len(), most), (3, 2));
+
+    // Opening a repo that is still waiting moves it to the front.
+    h.app.start_auto_fetch();
+    h.app.config.auto_fetch.parallel = 1;
+    h.app.auto_fetch_tick();
+    assert_eq!(h.app.auto_fetch.queue, &clones[1..]);
+    h.app.open_repo(clones[2].clone());
+    assert_eq!(h.app.auto_fetch.queue, [clones[2].clone(), clones[1].clone()]);
+
+    // Turning it off drops what is waiting.
+    h.app.config.auto_fetch.interval_minutes = 0;
+    h.app.auto_fetch_tick();
+    assert!(h.app.auto_fetch.queue.is_empty());
+    h.settle();
+    h.app.start_auto_fetch();
+    assert!(run_sweep(&mut h).0.is_empty());
+}
+
+#[test]
+fn auto_fetch_failure_is_quiet_and_does_not_stop_the_sweep() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, source, clones) = auto_fetch_setup(t.path(), &["one", "two"], Default::default());
+    let good_url = t.path().join("remote.git").to_string_lossy().into_owned();
+    git(&clones[0], &["remote", "set-url", "origin", &t.path().join("nowhere.git").to_string_lossy()]);
+    push_commit(&source);
+    let mut h = Harness::new(&config);
+    for _ in 0..2 {
+        h.app.start_auto_fetch();
+        assert_eq!(run_sweep(&mut h).0.len(), 2);
+    }
+    assert_eq!(behind(&h, &clones[1]), 1);
+    assert!(h.app.modals.is_empty());
+    let logged = h.app.history.iter().filter(|l| l.contains("Auto-fetch failed")).count();
+    assert_eq!(logged, 1, "{:?}", h.app.history);
+    let row = h.app.tree_index_of(Some(&clones[0])).unwrap();
+    let tip = |h: &Harness| h.app.tooltip_for(Hit::TreeRow(row)).unwrap().join("\n");
+    assert!(tip(&h).contains("Auto-fetch failed: fatal:"), "{}", tip(&h));
+
+    git(&clones[0], &["remote", "set-url", "origin", &good_url]);
+    h.app.start_auto_fetch();
+    run_sweep(&mut h);
+    assert!(!tip(&h).contains("Auto-fetch failed"));
+}
+
+#[test]
+fn pull_waits_for_an_auto_fetch_of_the_same_repo() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, source, clones) = auto_fetch_setup(t.path(), &["one"], Default::default());
+    let mut h = Harness::new(&config);
+    h.app.open_repo(clones[0].clone());
+    h.settle();
+    push_commit(&source);
+    h.app.start_auto_fetch();
+    h.app.auto_fetch_tick();
+    assert!(h.app.auto_fetch.is_running(&clones[0]));
+
+    h.app.dispatch(crate::app::actions::Action::Pull);
+    assert!(h.app.running.is_empty());
+    assert!(h.app.toast.as_ref().unwrap().0.contains("Waiting for auto-fetch"));
+    // Nor is a repo deleted under a running fetch.
+    h.app.dispatch(crate::app::actions::Action::DeleteRepo { path: clones[0].clone(), worktree_of: None });
+    assert!(clones[0].exists() && h.app.view.is_some());
+
+    h.settle();
+    let log = cli::run(&GitCmd::new(&clones[0], ["log", "-1", "--format=%s"])).unwrap();
+    assert_eq!(log.stdout.trim(), "incoming");
+    assert!(h.app.modals.is_empty());
+
+    // The other way round, a sweep passes over a repo with a pull running.
+    h.app.dispatch(crate::app::actions::Action::Pull);
+    h.app.start_auto_fetch();
+    h.app.auto_fetch_tick();
+    assert!(h.app.auto_fetch.running.is_empty());
+    assert_eq!(h.app.auto_fetch.queue.len(), 1);
+    h.settle();
+}
+
+#[test]
+fn auto_fetch_covers_an_open_worktree_and_its_main_clone_once() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, _, clones) = auto_fetch_setup(t.path(), &["one", "two"], Default::default());
+    let wt = t.path().join("one-wt");
+    git(&clones[0], &["worktree", "add", "-q", "-b", "side", &wt.to_string_lossy()]);
+    let mut h = Harness::new(&config);
+    h.app.open_repo(wt);
+    h.settle();
+    h.app.start_auto_fetch();
+    let open = h.app.repo_path().unwrap();
+    assert_eq!(run_sweep(&mut h).0, [open, clones[1].clone()]);
+}
+
+#[test]
+fn auto_fetch_settings_form() {
+    let t = tempfile::tempdir().unwrap();
+    let (config, _, _) = auto_fetch_setup(t.path(), &["one"], Default::default());
+    let mut h = Harness::new(&config);
+    h.app.repos_header_menu(1, 1);
+    let item = match h.app.modals.last() {
+        Some(Modal::Menu(m)) => m.items.iter().position(|i| i.label == "Auto-Fetch Settings…").unwrap(),
+        _ => panic!("expected the Repos menu"),
+    };
+    h.draw();
+    h.click_hit(Hit::Modal(crate::ui::hit::ModalHit::Item(item)), MouseButton::Left);
+    let retype = |h: &mut Harness, s: &str| {
+        h.key_mod(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        s.chars().for_each(|c| h.key(KeyCode::Char(c)));
+    };
+    retype(&mut h, "soon");
+    h.key(KeyCode::Enter);
+    assert!(h.draw().contains("Minutes must be a whole number"));
+    retype(&mut h, "15");
+    h.key(KeyCode::Tab);
+    retype(&mut h, "0");
+    h.key(KeyCode::Enter);
+    assert!(h.draw().contains("Fetches at once must be"));
+    retype(&mut h, "3");
+    h.key(KeyCode::Enter);
+    assert!(h.app.modals.is_empty());
+    let saved = crate::config::Config::load(&config).unwrap().auto_fetch;
+    assert_eq!((saved.interval_minutes, saved.parallel), (15, 3));
+    assert!(h.app.auto_fetch.next_sweep.is_some());
 }

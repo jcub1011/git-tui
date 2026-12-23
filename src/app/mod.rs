@@ -1,6 +1,7 @@
 //! Application state and the reactions to background job results.
 
 pub mod actions;
+pub mod autofetch;
 pub mod branch_tree;
 pub mod browse;
 pub mod forms;
@@ -49,7 +50,8 @@ pub struct RunningOp {
     pub index: bool,
 }
 
-/// An op waiting for an index-writing op on the same repo to finish.
+/// An op waiting for another on the same repo to finish: an index-writing op for an earlier
+/// one, a fetch/pull/push for an auto-fetch.
 struct QueuedOp {
     id: u64,
     op: Op,
@@ -173,6 +175,7 @@ pub struct App {
     pub running: HashMap<u64, RunningOp>,
     next_op: u64,
     queued: VecDeque<QueuedOp>,
+    pub auto_fetch: autofetch::AutoFetch,
     pub history: VecDeque<String>,
     /// Model lists fetched for the AI Settings form, by provider and connection settings.
     pub ai_models: HashMap<crate::ai::ModelsKey, ModelsState>,
@@ -233,6 +236,7 @@ impl App {
             running: HashMap::new(),
             next_op: 0,
             queued: VecDeque::new(),
+            auto_fetch: autofetch::AutoFetch::default(),
             history: VecDeque::new(),
             ai_models: HashMap::new(),
             toast: None,
@@ -359,13 +363,15 @@ impl App {
         self.view.as_ref().map(|v| v.path.clone())
     }
 
-    /// The fetch/pull/push running against `repo`, if any (the earliest started wins).
+    /// The fetch/pull/push running against `repo`, if any (the earliest started wins, and an
+    /// auto-fetch comes last).
     pub fn syncing(&self, repo: &Path) -> Option<SyncKind> {
         self.running
             .iter()
             .filter(|(_, r)| r.sync.is_some() && registry::same_path(&r.repo, repo))
             .min_by_key(|(id, _)| **id)
             .and_then(|(_, r)| r.sync)
+            .or_else(|| self.auto_fetch.is_running(repo).then_some(SyncKind::Fetch))
     }
 
     // ---------------------------------------------------------------------------------------
@@ -519,6 +525,7 @@ impl App {
             self.close_repo();
         }
         self.forget_cached(path);
+        self.auto_fetch.forget(path);
         registry::remove(&mut self.config, path);
         self.entries.retain(|e| !registry::same_path(&e.path, path));
         self.save_config();
@@ -536,6 +543,12 @@ impl App {
     }
 
     fn delete_repo(&mut self, path: PathBuf, worktree_of: Option<PathBuf>) {
+        if self.auto_fetch.is_running(&path) {
+            self.toast_err("This repo is being auto-fetched; try again in a moment");
+            return;
+        }
+        // Not while its files are being deleted.
+        self.auto_fetch.forget(&path);
         // Release every handle on the folder first; Windows refuses to delete open files.
         if self.view.as_ref().is_some_and(|v| v.path.starts_with(&path) || registry::same_path(&v.path, &path)) {
             self.close_repo();
@@ -637,6 +650,7 @@ impl App {
         self.config.ui.last_repo = Some(path.clone());
         self.save_config();
         self.start_watcher(&path);
+        self.prioritize_auto_fetch(&path);
         // History, refs, and status all start now; none waits for another.
         self.load_log(true);
         if let Some(v) = &mut self.view {
@@ -912,12 +926,29 @@ impl App {
 
     /// Run `op` now, or queue it behind an index-writing op already running on the same repo
     /// (two at once would race for `index.lock`, and must apply in the order they were asked).
+    /// A fetch, pull or push likewise waits for an auto-fetch: both would lock the same refs.
     fn launch_op(&mut self, id: u64, op: Op, repo: PathBuf, after: After, show_log: bool) {
         if op.index && self.index_busy(&repo) {
             self.queued.push_back(QueuedOp { id, op, repo, after, show_log });
             return;
         }
+        if op.sync.is_some() && self.auto_fetch.is_running(&repo) {
+            self.toast_info("Waiting for auto-fetch to finish…");
+            self.queued.push_back(QueuedOp { id, op, repo, after, show_log });
+            return;
+        }
         self.spawn_op(id, op, repo, after, show_log);
+    }
+
+    /// Start the fetches, pulls and pushes that waited for an auto-fetch of `repo`.
+    fn release_queued_syncs(&mut self, repo: &Path) {
+        let (ready, rest): (VecDeque<_>, VecDeque<_>) = std::mem::take(&mut self.queued)
+            .into_iter()
+            .partition(|q| q.op.sync.is_some() && registry::same_path(&q.repo, repo));
+        self.queued = rest;
+        for q in ready {
+            self.spawn_op(q.id, q.op, q.repo, q.after, q.show_log);
+        }
     }
 
     fn index_busy(&self, repo: &Path) -> bool {
@@ -989,7 +1020,7 @@ impl App {
     fn op_finished(&mut self, op_id: u64, success: bool, output: String) {
         let Some(op) = self.running.remove(&op_id) else { return };
         if op.index
-            && let Some(i) = self.queued.iter().position(|q| registry::same_path(&q.repo, &op.repo))
+            && let Some(i) = self.queued.iter().position(|q| q.op.index && registry::same_path(&q.repo, &op.repo))
             && let Some(q) = self.queued.remove(i)
         {
             self.spawn_op(q.id, q.op, q.repo, q.after, q.show_log);
@@ -1038,6 +1069,9 @@ impl App {
             self.toast_err(format!("✗ {} failed", op.label));
         }
 
+        if success && op.sync.is_some() {
+            self.auto_fetch.clear_error(&op.repo);
+        }
         if success {
             match &op.after {
                 After::Nothing => {}
@@ -1108,6 +1142,7 @@ impl App {
         if self.last_summary_sweep.elapsed() > SUMMARY_INTERVAL {
             self.refresh_all_summaries();
         }
+        self.auto_fetch_tick();
     }
 
     fn handle_job(&mut self, job: JobMsg) {
@@ -1242,6 +1277,7 @@ impl App {
                     }
                 }
             }
+            JobMsg::AutoFetched { path, result } => self.auto_fetched(path, result),
             JobMsg::OpDone { op_id, success, output } => self.op_finished(op_id, success, output),
             JobMsg::DeleteInfo { path, warnings, worktree_of } => {
                 let name = path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

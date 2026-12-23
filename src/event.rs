@@ -68,6 +68,11 @@ pub enum JobMsg {
         ai_gen: u64,
         result: Result<crate::ai::commit::Generated, String>,
     },
+    /// A background fetch ended; the error is git's output.
+    AutoFetched {
+        path: PathBuf,
+        result: Result<(), String>,
+    },
     OpOutput {
         op_id: u64,
         line: OutLine,

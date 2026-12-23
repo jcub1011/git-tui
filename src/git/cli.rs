@@ -3,9 +3,10 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::mpsc::Sender;
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
 /// One git invocation.
 #[derive(Debug, Clone)]
@@ -115,6 +116,75 @@ pub fn run(cmd: &GitCmd) -> anyhow::Result<CmdOutput> {
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
     })
+}
+
+/// Run a command nobody is waiting on: it never asks for credentials, and it is stopped, with
+/// everything it started, after `timeout`. Any `stdin` data is ignored.
+pub fn run_unattended(cmd: &GitCmd, timeout: Duration) -> anyhow::Result<CmdOutput> {
+    let deadline = Instant::now() + timeout;
+    let mut command = cmd.command();
+    command
+        .stdin(Stdio::null())
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_ASKPASS", "")
+        .env_remove("SSH_ASKPASS")
+        .env("SSH_ASKPASS_REQUIRE", "never");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Its own process group, so `kill_tree` reaches git's helpers.
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| anyhow::anyhow!("failed to start git: {e}"))?;
+    let stdout = read_all(child.stdout.take().expect("stdout piped"));
+    let stderr = read_all(child.stderr.take().expect("stderr piped"));
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            kill_tree(&mut child);
+            anyhow::bail!("timed out after {} s", timeout.as_secs());
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    // Bounded too: a helper that outlives git can keep the pipes open.
+    let left = || deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(1));
+    let stdout = stdout.recv_timeout(left()).unwrap_or_default();
+    let stderr = stderr.recv_timeout(left()).unwrap_or_default();
+    Ok(CmdOutput { success: status.success(), stdout, stderr })
+}
+
+/// Read a stream to its end on another thread.
+fn read_all(mut r: impl Read + Send + 'static) -> Receiver<String> {
+    let (tx, rx) = channel();
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = r.read_to_end(&mut buf);
+        let _ = tx.send(String::from_utf8_lossy(&buf).into_owned());
+    });
+    rx
+}
+
+/// Stop a process and its descendants (git's transport helpers survive git being killed).
+fn kill_tree(child: &mut Child) {
+    let pid = child.id();
+    #[cfg(windows)]
+    let mut killer = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("taskkill");
+        c.args(["/T", "/F", "/PID", &pid.to_string()]).creation_flags(0x0800_0000);
+        c
+    };
+    #[cfg(not(windows))]
+    let mut killer = {
+        let mut c = Command::new("kill");
+        c.args(["-KILL", "--", &format!("-{pid}")]);
+        c
+    };
+    let _ = killer.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Run a command, forwarding stdout/stderr lines to `sink` as they arrive.

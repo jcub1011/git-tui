@@ -42,6 +42,7 @@ impl App {
             MenuItem::new("Add Existing Clone (Folder Picker)…", Action::AddExistingBrowse),
             MenuItem::sep(),
             MenuItem::new("Refresh All", Action::Refresh),
+            MenuItem::new("Auto-Fetch Settings…", Action::OpenForm(FormKind::AutoFetch)),
             MenuItem::new("AI Settings…", Action::OpenAiSettings),
         ];
         self.push_menu("Repos", x, y, items);

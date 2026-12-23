@@ -17,6 +17,35 @@ pub struct Config {
     pub group_aliases: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub ai: AiConfig,
+    #[serde(default)]
+    pub auto_fetch: AutoFetchConfig,
+}
+
+/// Fetching every registered repo in the background.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AutoFetchConfig {
+    /// Minutes between fetches of each repo; 0 turns auto-fetching off.
+    pub interval_minutes: u64,
+    /// How many repos are fetched at once (at least 1).
+    pub parallel: usize,
+}
+
+impl Default for AutoFetchConfig {
+    fn default() -> Self {
+        Self { interval_minutes: 5, parallel: 1 }
+    }
+}
+
+impl AutoFetchConfig {
+    /// The longest interval, one week.
+    pub const MAX_MINUTES: u64 = 7 * 24 * 60;
+
+    /// Time between sweeps, or `None` when auto-fetching is off.
+    pub fn interval(&self) -> Option<std::time::Duration> {
+        let minutes = self.interval_minutes.min(Self::MAX_MINUTES);
+        (minutes > 0).then(|| std::time::Duration::from_secs(minutes * 60))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -309,6 +338,16 @@ mod tests {
         assert_eq!(cfg.ai.anthropic.model, "haiku");
         assert_eq!(cfg.ai.claude_cli.model, "haiku");
         assert_eq!(cfg.ai.anthropic.api_key_env, "MY_KEY");
+    }
+
+    #[test]
+    fn auto_fetch_defaults_and_limits() {
+        let cfg: Config = toml::from_str("[ui]\nshow_repos = false\n").unwrap();
+        assert_eq!(cfg.auto_fetch, AutoFetchConfig { interval_minutes: 5, parallel: 1 });
+        let cfg: Config = toml::from_str("[auto_fetch]\ninterval_minutes = 0\n").unwrap();
+        assert_eq!((cfg.auto_fetch.interval(), cfg.auto_fetch.parallel), (None, 1));
+        let huge = AutoFetchConfig { interval_minutes: u64::MAX, parallel: 1 };
+        assert_eq!(huge.interval().unwrap().as_secs(), 7 * 24 * 3600);
     }
 
     #[test]

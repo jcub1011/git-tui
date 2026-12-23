@@ -684,6 +684,7 @@ const HELP: &[(&str, &str)] = &[
     ("x / D", "remove from list (keep files) · delete from disk (confirms)"),
     ("R", "set an alias for the clone or group (display name only)"),
     ("f / p / o / t", "fetch · pull · open folder · open terminal"),
+    ("right-click title", "Auto-Fetch Settings… sets how often repos are fetched in the background"),
     ("", ""),
     ("", "BRANCHES"),
     ("Enter", "check out branch / jump to tag / open worktree or submodule"),

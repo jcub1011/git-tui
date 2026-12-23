@@ -32,6 +32,8 @@ pub enum FormKind {
     Alias(AliasTarget),
     /// Edit the branch patterns listed first in the branch trees.
     PriorityBranches,
+    /// How often, and how many at once, repos are fetched in the background.
+    AutoFetch,
     /// Choose the AI provider and model. Holds the settings being edited: the model and key
     /// fields show the values of `provider`, and switching provider swaps them.
     AiSettings(Box<crate::config::AiConfig>),

@@ -43,7 +43,9 @@ impl App {
     /// How long the event loop may sleep before something on screen needs to change.
     pub fn wake_after(&self) -> Duration {
         // Animate spinners: running ops, and the file lists while they are still the cached ones.
-        let busy = !self.running.is_empty() || self.view.as_ref().is_some_and(|v| v.stale_status || v.ai_pending);
+        let busy = !self.running.is_empty()
+            || !self.auto_fetch.running.is_empty()
+            || self.view.as_ref().is_some_and(|v| v.stale_status || v.ai_pending);
         let base = if busy { Duration::from_millis(120) } else { Duration::from_millis(1000) };
         match self.hover {
             Some(h) if self.config.ui.tooltips && h.since.elapsed() < TOOLTIP_DELAY => {
@@ -174,6 +176,9 @@ impl App {
                         st.push_str(" · uncommitted changes");
                     }
                     l.push(st);
+                }
+                if let Some(err) = self.auto_fetch.error_for(&e.path) {
+                    l.push(format!("Auto-fetch failed: {err}"));
                 }
                 Some(l)
             }

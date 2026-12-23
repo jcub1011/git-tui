@@ -95,6 +95,22 @@ impl App {
                 ));
                 f
             }
+            FormKind::AutoFetch => {
+                let c = self.config.auto_fetch;
+                let mut f = Form::new(
+                    "Auto-Fetch Settings",
+                    kind.clone(),
+                    vec![
+                        Field::text("Minutes between fetches (0 = off)", c.interval_minutes.to_string()),
+                        Field::text("Fetches at once", c.parallel.max(1).to_string()),
+                    ],
+                )
+                .ok_label("Save");
+                f.hint = Some(
+                    "Every repo in the list is fetched in the background. More at once finishes sooner but uses more of the network.".into(),
+                );
+                f
+            }
             FormKind::AiSettings(_) => return self.open_ai_settings(),
             FormKind::GitConfig(gc) => return self.open_git_config(gc.repo.clone()),
             FormKind::CloneNew => return self.open_clone_form(String::new()),
@@ -451,6 +467,22 @@ impl App {
                     v.priority = list;
                     v.rebuild_ref_rows();
                 }
+            }
+            FormKind::AutoFetch => {
+                let max = crate::config::AutoFetchConfig::MAX_MINUTES;
+                let Some(interval_minutes) = form.value(0).parse().ok().filter(|m| *m <= max) else {
+                    fail!("Minutes must be a whole number from 0 to {max}")
+                };
+                let Some(parallel) = form.value(1).parse().ok().filter(|n| *n >= 1) else {
+                    fail!("Fetches at once must be a whole number, 1 or more")
+                };
+                self.config.auto_fetch = crate::config::AutoFetchConfig { interval_minutes, parallel };
+                self.save_config();
+                self.start_auto_fetch();
+                self.toast_info(match interval_minutes {
+                    0 => "Auto-fetch is off".to_string(),
+                    m => format!("Auto-fetching every {m} min, {parallel} at a time"),
+                });
             }
             FormKind::CloneNew => {
                 let (u, parent, folder, branch) = (form.value(0), form.value(1), form.value(2), form.value(3));

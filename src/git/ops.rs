@@ -108,6 +108,13 @@ pub fn fetch_all(cwd: &Path) -> Op {
     Op::streaming("Fetch all", vec![g(cwd, &["fetch", "--all", "--prune", "--progress"])]).syncs(SyncKind::Fetch)
 }
 
+/// The background fetch. One connection at a time, whatever the user's `fetch.parallel`; no
+/// pruning and no `FETCH_HEAD`, so it only ever adds commits; and no repository maintenance,
+/// which could outlast the time limit.
+pub fn auto_fetch_cmd(cwd: &Path) -> GitCmd {
+    g(cwd, &["fetch", "--all", "--jobs=1", "--no-write-fetch-head", "--no-auto-maintenance"])
+}
+
 pub fn fetch_remote(cwd: &Path, remote: &str) -> Op {
     Op::streaming(format!("Fetch {remote}"), vec![g(cwd, &["fetch", "--prune", "--progress", remote])])
         .syncs(SyncKind::Fetch)

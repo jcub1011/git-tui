@@ -521,3 +521,18 @@ fn live_claude_cli_commit_message() {
     assert!(!g.message.is_empty());
     assert!(!crate::ai::commit::strip_commentary(&g.message).1, "review comments in the message");
 }
+
+#[test]
+fn unattended_command_is_stopped_after_its_timeout() {
+    use std::time::{Duration, Instant};
+    let t = tempfile::tempdir().unwrap();
+    // The alias runs through a shell, so the process holding the pipes is not git itself.
+    let cmd = GitCmd::new(t.path(), ["-c", "alias.hang=!sleep 30", "hang"]);
+    let start = Instant::now();
+    let err = cli::run_unattended(&cmd, Duration::from_secs(1)).unwrap_err();
+    assert!(err.to_string().contains("timed out"), "{err}");
+    assert!(start.elapsed() < Duration::from_secs(15));
+
+    let ok = cli::run_unattended(&GitCmd::new(t.path(), ["--version"]), Duration::from_secs(30)).unwrap();
+    assert!(ok.success && ok.stdout.starts_with("git version"));
+}

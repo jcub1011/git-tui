@@ -111,6 +111,7 @@ fn run(terminal: &mut ratatui::DefaultTerminal) -> anyhow::Result<()> {
     });
 
     let mut app = App::new(config::config_path(), cache::default_dir(), tx);
+    app.start_auto_fetch();
     let mut draw_failures = 0u32;
     loop {
         if std::mem::take(&mut app.redraw_all) {
